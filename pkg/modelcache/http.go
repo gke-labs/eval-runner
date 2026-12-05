@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gke-labs/eval-runner/pkg/replay"
 	"github.com/go-logr/logr"
@@ -145,11 +146,12 @@ func parseProviderRunToken(headerName string, value string) (string, bool) {
 	return runName, true
 }
 
-// Stats holds atomic cache counters observed by HTTPHandler.
+// Stats holds atomic cache and retry counters observed by HTTPHandler.
 type Stats struct {
 	Hits    int64
 	Misses  int64
 	Records int64
+	Retries int64
 }
 
 // HTTPOptions configures HTTPHandler.
@@ -180,10 +182,12 @@ type HTTPHandler struct {
 	logger            logr.Logger
 	injectCredentials func(ctx context.Context, runName string, req *http.Request) error
 	resolveMode       func(ctx context.Context, runName string) Mode
+	retryBaseBackoff  time.Duration
 
 	hits    atomic.Int64
 	misses  atomic.Int64
 	records atomic.Int64
+	retries atomic.Int64
 }
 
 // NewHTTPHandler constructs an HTTPHandler from the provided options.
@@ -237,12 +241,13 @@ func (handler *HTTPHandler) SetMode(mode Mode) {
 	handler.mu.Unlock()
 }
 
-// Stats returns a snapshot of the handler's hit, miss, and record counters.
+// Stats returns a snapshot of the handler's cache and retry counters.
 func (handler *HTTPHandler) Stats() Stats {
 	return Stats{
 		Hits:    handler.hits.Load(),
 		Misses:  handler.misses.Load(),
 		Records: handler.records.Load(),
+		Retries: handler.retries.Load(),
 	}
 }
 
@@ -255,12 +260,29 @@ func (handler *HTTPHandler) effectiveMode(ctx context.Context, runName string) M
 	return handler.Mode()
 }
 
+type upstreamBody struct {
+	buffered   []byte
+	stream     io.Reader
+	replayable bool
+}
+
+func (body upstreamBody) reader(method string) io.Reader {
+	if body.replayable {
+		if len(body.buffered) == 0 && (method == http.MethodGet || method == http.MethodHead) {
+			return nil
+		}
+		return bytes.NewReader(body.buffered)
+	}
+	return body.stream
+}
+
 // ServeHTTP handles an incoming LLM API request with optional cache lookup/recording.
 func (handler *HTTPHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	runName := ExtractRunName(request.Header)
 	mode := handler.effectiveMode(request.Context(), runName)
-	if mode == ModeOff || handler.store == nil || request.Method != http.MethodPost {
-		handler.proxyDirect(writer, request, request.Body)
+
+	if !isRetryableMethod(request.Method) {
+		handler.proxyDirect(writer, request, upstreamBody{stream: request.Body})
 		return
 	}
 
@@ -270,13 +292,21 @@ func (handler *HTTPHandler) ServeHTTP(writer http.ResponseWriter, request *http.
 		return
 	}
 	if truncated {
-		handler.proxyDirect(writer, request, io.MultiReader(bytes.NewReader(rawRequestBody), request.Body))
+		handler.proxyDirect(writer, request, upstreamBody{
+			stream: io.MultiReader(bytes.NewReader(rawRequestBody), request.Body),
+		})
+		return
+	}
+
+	bufferedBody := upstreamBody{buffered: rawRequestBody, replayable: true}
+	if mode == ModeOff || handler.store == nil || request.Method != http.MethodPost {
+		handler.proxyDirect(writer, request, bufferedBody)
 		return
 	}
 
 	requestMap, ok := decodeJSONObject(rawRequestBody)
 	if !ok || isStreamingRequest(request, requestMap) {
-		handler.proxyDirect(writer, request, bytes.NewReader(rawRequestBody))
+		handler.proxyDirect(writer, request, bufferedBody)
 		return
 	}
 
@@ -301,7 +331,7 @@ func (handler *HTTPHandler) ServeHTTP(writer http.ResponseWriter, request *http.
 	_, requestKey, bindings, err := handler.normalizer.NormalizeRequest(replayRequest)
 	if err != nil {
 		handler.logger.Error(err, "modelcache: normalize HTTP request failed; proxying directly")
-		handler.proxyDirect(writer, request, bytes.NewReader(rawRequestBody))
+		handler.proxyDirect(writer, request, bufferedBody)
 		return
 	}
 	key := cacheKey(modelName, requestKey)
@@ -315,7 +345,7 @@ func (handler *HTTPHandler) ServeHTTP(writer http.ResponseWriter, request *http.
 		}
 		handler.misses.Add(1)
 		logCacheEvent(handler.logger, "miss", "http", mode, modelName, key, runName)
-		handler.proxyDirect(writer, request, bytes.NewReader(rawRequestBody))
+		handler.proxyDirect(writer, request, bufferedBody)
 		return
 	}
 
@@ -349,7 +379,12 @@ func (handler *HTTPHandler) proxyAndRecord(
 	rawRequestBody []byte, key string, bindings *replay.Bindings,
 	mode Mode, modelName string, runName string,
 ) {
-	upstreamResponse, err := handler.doUpstream(incoming, targetURL, bytes.NewReader(rawRequestBody), true)
+	upstreamResponse, err := handler.doUpstreamWithRetry(
+		incoming,
+		targetURL,
+		upstreamBody{buffered: rawRequestBody, replayable: true},
+		true,
+	)
 	if err != nil {
 		http.Error(writer, "upstream request failed", http.StatusBadGateway)
 		return
@@ -399,13 +434,13 @@ func (handler *HTTPHandler) proxyAndRecord(
 	}
 }
 
-func (handler *HTTPHandler) proxyDirect(writer http.ResponseWriter, incoming *http.Request, body io.Reader) {
+func (handler *HTTPHandler) proxyDirect(writer http.ResponseWriter, incoming *http.Request, body upstreamBody) {
 	targetURL, err := handler.resolveUpstreamURL(incoming)
 	if err != nil {
 		http.Error(writer, err.Error(), http.StatusBadGateway)
 		return
 	}
-	upstreamResponse, err := handler.doUpstream(incoming, targetURL, body, false)
+	upstreamResponse, err := handler.doUpstreamWithRetry(incoming, targetURL, body, false)
 	if err != nil {
 		http.Error(writer, "upstream request failed", http.StatusBadGateway)
 		return
