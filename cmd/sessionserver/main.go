@@ -31,13 +31,13 @@ import (
 )
 
 func main() {
-	var listenAddr string
-	var dbPath string
+	var listenAddress string
+	var databasePath string
 	var maxWatchEvents int64
 	var showVersion bool
 
-	flag.StringVar(&listenAddr, "listen-addr", ":8080", "TCP address for the HTTP server to listen on")
-	flag.StringVar(&dbPath, "db-path", "/data/sessions.db", "Path to the SQLite database file")
+	flag.StringVar(&listenAddress, "listen-addr", ":8080", "TCP address for the HTTP server to listen on")
+	flag.StringVar(&databasePath, "db-path", "/data/sessions.db", "Path to the SQLite database file")
 	flag.Int64Var(&maxWatchEvents, "max-watch-events", sessionserver.DefaultMaxWatchEvents, "Maximum number of historical watch events retained in SQLite (negative disables compaction)")
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit")
 	flag.Parse()
@@ -48,11 +48,11 @@ func main() {
 	}
 
 	store, err := sessionserver.OpenStore(sessionserver.StoreOptions{
-		Path:           dbPath,
+		Path:           databasePath,
 		MaxWatchEvents: maxWatchEvents,
 	})
 	if err != nil {
-		log.Fatalf("unable to open session store at %q: %v", dbPath, err)
+		log.Fatalf("unable to open session store at %q: %v", databasePath, err)
 	}
 	defer func() {
 		if closeErr := store.Close(); closeErr != nil {
@@ -65,7 +65,7 @@ func main() {
 	// WriteTimeout is intentionally left unset (0) so long-lived Kubernetes WATCH streams
 	// are not terminated prematurely; per-watch timeoutSeconds controls stream lifetime.
 	httpServer := &http.Server{
-		Addr:              listenAddr,
+		Addr:              listenAddress,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -75,7 +75,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("sessionserver %s listening on %s (db=%s)", version.String(), listenAddr, dbPath)
+		log.Printf("sessionserver %s listening on %s (db=%s)", version.String(), listenAddress, databasePath)
 		if serveErr := httpServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			log.Fatalf("HTTP server failed: %v", serveErr)
 		}
@@ -84,10 +84,9 @@ func main() {
 	<-ctx.Done()
 	log.Println("shutting down sessionserver gracefully...")
 
-	// Close store first so any active WATCH handlers exit cleanly before HTTP shutdown waits.
-	if closeErr := store.Close(); closeErr != nil {
-		log.Printf("error closing session store during shutdown: %v", closeErr)
-	}
+	// Unblock active WATCH streams first while keeping SQLite open so in-flight CRUD/status
+	// requests finish cleanly during HTTP server drain, then close the database via defer.
+	store.CloseWatches()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
