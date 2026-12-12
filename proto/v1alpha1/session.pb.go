@@ -41,11 +41,16 @@ type SessionPhase int32
 
 const (
 	SessionPhase_SESSION_PHASE_UNSPECIFIED SessionPhase = 0
-	SessionPhase_SESSION_PHASE_PENDING     SessionPhase = 1
-	SessionPhase_SESSION_PHASE_RUNNING     SessionPhase = 2
-	SessionPhase_SESSION_PHASE_SUCCEEDED   SessionPhase = 3
-	SessionPhase_SESSION_PHASE_FAILED      SessionPhase = 4
-	SessionPhase_SESSION_PHASE_CANCELED    SessionPhase = 5
+	// SessionPhasePending indicates the session was created and has not started executing yet.
+	SessionPhase_SESSION_PHASE_PENDING SessionPhase = 1
+	// SessionPhaseRunning indicates the session's controller-hosted agent loop is actively executing.
+	SessionPhase_SESSION_PHASE_RUNNING SessionPhase = 2
+	// SessionPhaseSucceeded indicates the session completed without a fatal model or infrastructure error.
+	SessionPhase_SESSION_PHASE_SUCCEEDED SessionPhase = 3
+	// SessionPhaseFailed indicates the session terminated due to a model, infrastructure, or deadline error.
+	SessionPhase_SESSION_PHASE_FAILED SessionPhase = 4
+	// SessionPhaseCanceled indicates the session was canceled before completing.
+	SessionPhase_SESSION_PHASE_CANCELED SessionPhase = 5
 )
 
 // Enum value maps for SessionPhase.
@@ -99,13 +104,19 @@ func (SessionPhase) EnumDescriptor() ([]byte, []int) {
 type SessionOutcome int32
 
 const (
-	SessionOutcome_SESSION_OUTCOME_UNSPECIFIED       SessionOutcome = 0
-	SessionOutcome_SESSION_OUTCOME_COMPLETED         SessionOutcome = 1
-	SessionOutcome_SESSION_OUTCOME_MAX_STEPS         SessionOutcome = 2
+	SessionOutcome_SESSION_OUTCOME_UNSPECIFIED SessionOutcome = 0
+	// SessionOutcomeCompleted indicates the model returned a turn without tool calls.
+	SessionOutcome_SESSION_OUTCOME_COMPLETED SessionOutcome = 1
+	// SessionOutcomeMaxSteps indicates the session reached its configured maximum turn limit.
+	SessionOutcome_SESSION_OUTCOME_MAX_STEPS SessionOutcome = 2
+	// SessionOutcomeDeadlineExceeded indicates the session reached its deadline before completing.
 	SessionOutcome_SESSION_OUTCOME_DEADLINE_EXCEEDED SessionOutcome = 3
-	SessionOutcome_SESSION_OUTCOME_MODEL_ERROR       SessionOutcome = 4
-	SessionOutcome_SESSION_OUTCOME_CANCELED          SessionOutcome = 5
-	SessionOutcome_SESSION_OUTCOME_FAILED            SessionOutcome = 6
+	// SessionOutcomeModelError indicates the model returned an error or invalid response.
+	SessionOutcome_SESSION_OUTCOME_MODEL_ERROR SessionOutcome = 4
+	// SessionOutcomeCanceled indicates the session was canceled before completing.
+	SessionOutcome_SESSION_OUTCOME_CANCELED SessionOutcome = 5
+	// SessionOutcomeFailed indicates the session failed due to an infrastructure or configuration error.
+	SessionOutcome_SESSION_OUTCOME_FAILED SessionOutcome = 6
 )
 
 // Enum value maps for SessionOutcome.
@@ -162,9 +173,15 @@ type SessionMessageRole int32
 
 const (
 	SessionMessageRole_SESSION_MESSAGE_ROLE_UNSPECIFIED SessionMessageRole = 0
-	SessionMessageRole_SESSION_MESSAGE_ROLE_USER        SessionMessageRole = 1
-	SessionMessageRole_SESSION_MESSAGE_ROLE_ASSISTANT   SessionMessageRole = 2
-	SessionMessageRole_SESSION_MESSAGE_ROLE_TOOL        SessionMessageRole = 3
+	// SessionMessageRoleUser represents a user instruction or follow-up message.
+	// +k8s:crd:value=user
+	SessionMessageRole_SESSION_MESSAGE_ROLE_USER SessionMessageRole = 1
+	// SessionMessageRoleAssistant represents a model-generated assistant turn.
+	// +k8s:crd:value=assistant
+	SessionMessageRole_SESSION_MESSAGE_ROLE_ASSISTANT SessionMessageRole = 2
+	// SessionMessageRoleTool represents the results of executing tool calls requested by an assistant turn.
+	// +k8s:crd:value=tool
+	SessionMessageRole_SESSION_MESSAGE_ROLE_TOOL SessionMessageRole = 3
 )
 
 // Enum value maps for SessionMessageRole.
@@ -215,10 +232,14 @@ type SessionMessagePhase int32
 
 const (
 	SessionMessagePhase_SESSION_MESSAGE_PHASE_UNSPECIFIED SessionMessagePhase = 0
-	SessionMessagePhase_SESSION_MESSAGE_PHASE_PENDING     SessionMessagePhase = 1
-	SessionMessagePhase_SESSION_MESSAGE_PHASE_RUNNING     SessionMessagePhase = 2
-	SessionMessagePhase_SESSION_MESSAGE_PHASE_COMPLETED   SessionMessagePhase = 3
-	SessionMessagePhase_SESSION_MESSAGE_PHASE_FAILED      SessionMessagePhase = 4
+	// SessionMessagePhasePending indicates the message has been created and is awaiting processing.
+	SessionMessagePhase_SESSION_MESSAGE_PHASE_PENDING SessionMessagePhase = 1
+	// SessionMessagePhaseRunning indicates the message is currently being executed.
+	SessionMessagePhase_SESSION_MESSAGE_PHASE_RUNNING SessionMessagePhase = 2
+	// SessionMessagePhaseCompleted indicates the message has been finalized and persisted.
+	SessionMessagePhase_SESSION_MESSAGE_PHASE_COMPLETED SessionMessagePhase = 3
+	// SessionMessagePhaseFailed indicates processing of this message failed.
+	SessionMessagePhase_SESSION_MESSAGE_PHASE_FAILED SessionMessagePhase = 4
 )
 
 // Enum value maps for SessionMessagePhase.
@@ -757,10 +778,17 @@ func (x *EvalTokens) GetCacheWrite() int64 {
 
 // SessionSandboxReference identifies the target Sandbox backing tool execution for a Session.
 type SessionSandboxReference struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	Name           string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Namespace      string                 `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	AuthSecretName string                 `protobuf:"bytes,3,opt,name=auth_secret_name,json=authSecretName,proto3" json:"auth_secret_name,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Name is the name of the target Sandbox resource.
+	// +kubebuilder:validation:Required
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// Namespace is the namespace containing the target Sandbox resource.
+	// If empty, defaults to the controller's configured sandbox namespace.
+	// +optional
+	Namespace string `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	// AuthSecretName is the name of the Secret in the Session's namespace holding the sandboxd auth token.
+	// +optional
+	AuthSecretName string `protobuf:"bytes,3,opt,name=auth_secret_name,json=authSecretName,proto3" json:"auth_secret_name,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -816,24 +844,54 @@ func (x *SessionSandboxReference) GetAuthSecretName() string {
 	return ""
 }
 
-// SessionSpec defines the immutable desired inputs for running an agent Session.
+// SessionSpec defines the immutable desired inputs for running a controller-hosted agent Session.
 type SessionSpec struct {
-	state                 protoimpl.MessageState   `protogen:"open.v1"`
-	RunName               string                   `protobuf:"bytes,1,opt,name=run_name,json=runName,proto3" json:"run_name,omitempty"`
-	EvalId                string                   `protobuf:"bytes,2,opt,name=eval_id,json=evalId,proto3" json:"eval_id,omitempty"`
-	EvalAttempt           int32                    `protobuf:"varint,3,opt,name=eval_attempt,json=evalAttempt,proto3" json:"eval_attempt,omitempty"`
-	Model                 string                   `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
-	SystemPrompt          string                   `protobuf:"bytes,5,opt,name=system_prompt,json=systemPrompt,proto3" json:"system_prompt,omitempty"`
-	Instruction           string                   `protobuf:"bytes,6,opt,name=instruction,proto3" json:"instruction,omitempty"`
-	Sandbox               *SessionSandboxReference `protobuf:"bytes,7,opt,name=sandbox,proto3" json:"sandbox,omitempty"`
-	WorkingDir            string                   `protobuf:"bytes,8,opt,name=working_dir,json=workingDir,proto3" json:"working_dir,omitempty"`
-	Env                   map[string]string        `protobuf:"bytes,9,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	MaxSteps              int32                    `protobuf:"varint,10,opt,name=max_steps,json=maxSteps,proto3" json:"max_steps,omitempty"`
-	MaxOutputBytes        int32                    `protobuf:"varint,11,opt,name=max_output_bytes,json=maxOutputBytes,proto3" json:"max_output_bytes,omitempty"`
-	CommandTimeoutSeconds int32                    `protobuf:"varint,12,opt,name=command_timeout_seconds,json=commandTimeoutSeconds,proto3" json:"command_timeout_seconds,omitempty"`
-	Deadline              *timestamppb.Timestamp   `protobuf:"bytes,13,opt,name=deadline,proto3" json:"deadline,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// RunName is the name of the owning Run resource in the same namespace, if any.
+	// +optional
+	RunName string `protobuf:"bytes,1,opt,name=run_name,json=runName,proto3" json:"run_name,omitempty"`
+	// EvalID is the manifest eval identifier within the owning Run, if any.
+	// +optional
+	EvalId string `protobuf:"bytes,2,opt,name=eval_id,json=evalID,proto3" json:"eval_id,omitempty"`
+	// EvalAttempt is the zero-based eval restart attempt index for this Session.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	EvalAttempt int32 `protobuf:"varint,3,opt,name=eval_attempt,json=evalAttempt,proto3" json:"eval_attempt,omitempty"`
+	// Model is the LLM model identifier used for this session (for example, google/gemini-2.5-flash or mockllm/model).
+	// +kubebuilder:validation:Required
+	Model string `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
+	// SystemPrompt is the optional system instruction provided to the model on every turn.
+	// +optional
+	SystemPrompt string `protobuf:"bytes,5,opt,name=system_prompt,json=systemPrompt,proto3" json:"system_prompt,omitempty"`
+	// Instruction is the initial user prompt assigned to the agent session.
+	// +kubebuilder:validation:Required
+	Instruction string `protobuf:"bytes,6,opt,name=instruction,proto3" json:"instruction,omitempty"`
+	// Sandbox identifies the target Sandbox where agent tool commands are executed.
+	// +kubebuilder:validation:Required
+	Sandbox *SessionSandboxReference `protobuf:"bytes,7,opt,name=sandbox,proto3" json:"sandbox,omitempty"`
+	// WorkingDir is the working directory inside the sandbox for agent tool commands.
+	// +optional
+	WorkingDir string `protobuf:"bytes,8,opt,name=working_dir,json=workingDir,proto3" json:"working_dir,omitempty"`
+	// Env specifies additional environment variables passed to agent tool commands in the sandbox.
+	// +optional
+	Env map[string]string `protobuf:"bytes,9,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// MaxSteps limits the maximum number of model turns for this session (0 uses agent.DefaultMaxSteps).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxSteps int32 `protobuf:"varint,10,opt,name=max_steps,json=maxSteps,proto3" json:"max_steps,omitempty"`
+	// MaxOutputBytes limits the byte budget for each tool command output before truncation (0 uses agent.DefaultMaxOutputBytes).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxOutputBytes int32 `protobuf:"varint,11,opt,name=max_output_bytes,json=maxOutputBytes,proto3" json:"max_output_bytes,omitempty"`
+	// CommandTimeoutSeconds limits the duration in seconds for each individual tool command (0 uses agent.DefaultCommandTimeout).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	CommandTimeoutSeconds int32 `protobuf:"varint,12,opt,name=command_timeout_seconds,json=commandTimeoutSeconds,proto3" json:"command_timeout_seconds,omitempty"`
+	// Deadline is the absolute time by which the session must stop.
+	// +optional
+	Deadline      *timestamppb.Timestamp `protobuf:"bytes,13,opt,name=deadline,proto3" json:"deadline,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SessionSpec) Reset() {
@@ -959,22 +1017,48 @@ func (x *SessionSpec) GetDeadline() *timestamppb.Timestamp {
 
 // SessionStatus defines the observed progress, resource usage, and terminal outcome of a Session.
 type SessionStatus struct {
-	state                     protoimpl.MessageState `protogen:"open.v1"`
-	Phase                     SessionPhase           `protobuf:"varint,1,opt,name=phase,proto3,enum=evalrunner.v1alpha1.SessionPhase" json:"phase,omitempty"`
-	Outcome                   SessionOutcome         `protobuf:"varint,2,opt,name=outcome,proto3,enum=evalrunner.v1alpha1.SessionOutcome" json:"outcome,omitempty"`
-	Message                   string                 `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
-	Conditions                []*Condition           `protobuf:"bytes,4,rep,name=conditions,proto3" json:"conditions,omitempty"`
-	Turns                     int32                  `protobuf:"varint,5,opt,name=turns,proto3" json:"turns,omitempty"`
-	MessageCount              int32                  `protobuf:"varint,6,opt,name=message_count,json=messageCount,proto3" json:"message_count,omitempty"`
-	Tokens                    *EvalTokens            `protobuf:"bytes,7,opt,name=tokens,proto3" json:"tokens,omitempty"`
-	ModelDurationMilliseconds int64                  `protobuf:"varint,8,opt,name=model_duration_milliseconds,json=modelDurationMilliseconds,proto3" json:"model_duration_milliseconds,omitempty"`
-	ToolDurationMilliseconds  int64                  `protobuf:"varint,9,opt,name=tool_duration_milliseconds,json=toolDurationMilliseconds,proto3" json:"tool_duration_milliseconds,omitempty"`
-	DurationMilliseconds      int64                  `protobuf:"varint,10,opt,name=duration_milliseconds,json=durationMilliseconds,proto3" json:"duration_milliseconds,omitempty"`
-	StartedAt                 *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
-	FinishedAt                *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=finished_at,json=finishedAt,proto3" json:"finished_at,omitempty"`
-	ObservedAt                *timestamppb.Timestamp `protobuf:"bytes,13,opt,name=observed_at,json=observedAt,proto3" json:"observed_at,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Phase is the current lifecycle phase of the session.
+	// +optional
+	Phase SessionPhase `protobuf:"varint,1,opt,name=phase,proto3,enum=evalrunner.v1alpha1.SessionPhase" json:"phase,omitempty"`
+	// Outcome classifies why the session reached a terminal phase.
+	// +optional
+	Outcome SessionOutcome `protobuf:"varint,2,opt,name=outcome,proto3,enum=evalrunner.v1alpha1.SessionOutcome" json:"outcome,omitempty"`
+	// Message provides human-readable details about the current phase, error, or terminal outcome.
+	// +optional
+	Message string `protobuf:"bytes,3,opt,name=message,proto3" json:"message,omitempty"`
+	// Conditions track high-level readiness and state transitions of the session.
+	// +optional
+	Conditions []*Condition `protobuf:"bytes,4,rep,name=conditions,proto3" json:"conditions,omitempty"`
+	// Turns is the number of assistant model turns completed by this session so far.
+	// +optional
+	Turns int32 `protobuf:"varint,5,opt,name=turns,proto3" json:"turns,omitempty"`
+	// MessageCount is the total number of SessionMessage objects recorded for this session.
+	// +optional
+	MessageCount int32 `protobuf:"varint,6,opt,name=message_count,json=messageCount,proto3" json:"message_count,omitempty"`
+	// Tokens records cumulative token usage across all model turns in this session.
+	// +optional
+	Tokens *EvalTokens `protobuf:"bytes,7,opt,name=tokens,proto3" json:"tokens,omitempty"`
+	// ModelDurationMilliseconds is the cumulative wall-clock time spent waiting on model generation calls.
+	// +optional
+	ModelDurationMilliseconds int64 `protobuf:"varint,8,opt,name=model_duration_milliseconds,json=modelDurationMilliseconds,proto3" json:"model_duration_milliseconds,omitempty"`
+	// ToolDurationMilliseconds is the cumulative wall-clock time spent executing sandbox tool commands.
+	// +optional
+	ToolDurationMilliseconds int64 `protobuf:"varint,9,opt,name=tool_duration_milliseconds,json=toolDurationMilliseconds,proto3" json:"tool_duration_milliseconds,omitempty"`
+	// DurationMilliseconds is the total elapsed wall-clock duration of the session in milliseconds.
+	// +optional
+	DurationMilliseconds int64 `protobuf:"varint,10,opt,name=duration_milliseconds,json=durationMilliseconds,proto3" json:"duration_milliseconds,omitempty"`
+	// StartedAt is the time when the session began executing.
+	// +optional
+	StartedAt *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
+	// FinishedAt is the time when the session reached a terminal phase.
+	// +optional
+	FinishedAt *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=finished_at,json=finishedAt,proto3" json:"finished_at,omitempty"`
+	// ObservedAt is the time when the session controller last updated status for this session.
+	// +optional
+	ObservedAt    *timestamppb.Timestamp `protobuf:"bytes,13,opt,name=observed_at,json=observedAt,proto3" json:"observed_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SessionStatus) Reset() {
@@ -1098,7 +1182,16 @@ func (x *SessionStatus) GetObservedAt() *timestamppb.Timestamp {
 	return nil
 }
 
-// Session represents a single controller-hosted agent loop executing against a Sandbox.
+// Session is the Schema for the sessions API.
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Namespaced,shortName=sess
+// +kubebuilder:printcolumn:name="Run",type=string,JSONPath=`.spec.runName`
+// +kubebuilder:printcolumn:name="Eval",type=string,JSONPath=`.spec.evalID`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Outcome",type=string,JSONPath=`.status.outcome`
+// +kubebuilder:printcolumn:name="Turns",type=integer,JSONPath=`.status.turns`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type Session struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Metadata      *ObjectMeta            `protobuf:"bytes,1,opt,name=metadata,proto3" json:"metadata,omitempty"`
@@ -1159,7 +1252,8 @@ func (x *Session) GetStatus() *SessionStatus {
 	return nil
 }
 
-// SessionList contains a list of Session objects.
+// SessionList contains a list of Session.
+// +kubebuilder:object:root=true
 type SessionList struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Metadata      *ListMeta              `protobuf:"bytes,1,opt,name=metadata,proto3" json:"metadata,omitempty"`
@@ -1214,10 +1308,16 @@ func (x *SessionList) GetItems() []*Session {
 
 // SessionToolCall represents a bash command execution requested by the model in an assistant message.
 type SessionToolCall struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Command       string                 `protobuf:"bytes,2,opt,name=command,proto3" json:"command,omitempty"`
-	Opaque        string                 `protobuf:"bytes,3,opt,name=opaque,proto3" json:"opaque,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID is the provider-assigned identifier correlating this call with its tool result.
+	// +optional
+	Id string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// Command is the shell command requested by the model.
+	// +kubebuilder:validation:Required
+	Command string `protobuf:"bytes,2,opt,name=command,proto3" json:"command,omitempty"`
+	// Opaque preserves provider-specific metadata (such as thought signatures) required when replaying history to the model.
+	// +optional
+	Opaque        string `protobuf:"bytes,3,opt,name=opaque,proto3" json:"opaque,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1275,12 +1375,21 @@ func (x *SessionToolCall) GetOpaque() string {
 
 // SessionToolResult represents the outcome of executing one tool call in the target sandbox.
 type SessionToolResult struct {
-	state                protoimpl.MessageState `protogen:"open.v1"`
-	Id                   string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Command              string                 `protobuf:"bytes,2,opt,name=command,proto3" json:"command,omitempty"`
-	Output               string                 `protobuf:"bytes,3,opt,name=output,proto3" json:"output,omitempty"`
-	ExitCode             int32                  `protobuf:"varint,4,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
-	DurationMilliseconds int64                  `protobuf:"varint,5,opt,name=duration_milliseconds,json=durationMilliseconds,proto3" json:"duration_milliseconds,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// ID correlates this result with the corresponding SessionToolCall.ID.
+	// +optional
+	Id string `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// Command is the shell command that was executed.
+	// +optional
+	Command string `protobuf:"bytes,2,opt,name=command,proto3" json:"command,omitempty"`
+	// Output is the combined stdout/stderr output (truncated to MaxOutputBytes if necessary).
+	// +optional
+	Output string `protobuf:"bytes,3,opt,name=output,proto3" json:"output,omitempty"`
+	// ExitCode is the process exit status returned by the sandbox command.
+	ExitCode int32 `protobuf:"varint,4,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	// DurationMilliseconds is the wall-clock duration of the command execution in milliseconds.
+	// +optional
+	DurationMilliseconds int64 `protobuf:"varint,5,opt,name=duration_milliseconds,json=durationMilliseconds,proto3" json:"duration_milliseconds,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -1352,9 +1461,16 @@ func (x *SessionToolResult) GetDurationMilliseconds() int64 {
 
 // SessionToolExecution tracks an in-flight asynchronous sandbox command for a tool SessionMessage.
 type SessionToolExecution struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	CallIndex     int32                  `protobuf:"varint,1,opt,name=call_index,json=callIndex,proto3" json:"call_index,omitempty"`
-	ExecutionId   string                 `protobuf:"bytes,2,opt,name=execution_id,json=executionId,proto3" json:"execution_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// CallIndex is the zero-based index into the preceding assistant message's status.toolCalls currently executing.
+	// +kubebuilder:validation:Minimum=0
+	CallIndex int32 `protobuf:"varint,1,opt,name=call_index,json=callIndex,proto3" json:"call_index,omitempty"`
+	// ExecutionID is the deterministic sandboxd async execution identifier passed to StartAsync/PollAsync.
+	// +kubebuilder:validation:Required
+	ExecutionId string `protobuf:"bytes,2,opt,name=execution_id,json=executionID,proto3" json:"execution_id,omitempty"`
+	// StartedAt is the time when this tool command was started via StartAsync.
+	// +optional
+	// +k8s:crd:type=metav1.MicroTime
 	StartedAt     *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1413,13 +1529,26 @@ func (x *SessionToolExecution) GetStartedAt() *timestamppb.Timestamp {
 
 // SessionMessageSpec defines the immutable inputs for a conversation entry recorded for a Session.
 type SessionMessageSpec struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionName   string                 `protobuf:"bytes,1,opt,name=session_name,json=sessionName,proto3" json:"session_name,omitempty"`
-	RunName       string                 `protobuf:"bytes,2,opt,name=run_name,json=runName,proto3" json:"run_name,omitempty"`
-	Sequence      int32                  `protobuf:"varint,3,opt,name=sequence,proto3" json:"sequence,omitempty"`
-	Turn          int32                  `protobuf:"varint,4,opt,name=turn,proto3" json:"turn,omitempty"`
-	Role          SessionMessageRole     `protobuf:"varint,5,opt,name=role,proto3,enum=evalrunner.v1alpha1.SessionMessageRole" json:"role,omitempty"`
-	Text          string                 `protobuf:"bytes,6,opt,name=text,proto3" json:"text,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SessionName is the name of the parent Session resource in the same namespace.
+	// +kubebuilder:validation:Required
+	SessionName string `protobuf:"bytes,1,opt,name=session_name,json=sessionName,proto3" json:"session_name,omitempty"`
+	// RunName is the name of the Run owning the parent Session, if any.
+	// +optional
+	RunName string `protobuf:"bytes,2,opt,name=run_name,json=runName,proto3" json:"run_name,omitempty"`
+	// Sequence is the zero-based monotonically increasing index of this message within the Session.
+	// +kubebuilder:validation:Minimum=0
+	Sequence int32 `protobuf:"varint,3,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	// Turn is the one-based agent loop turn number associated with this message (0 for the initial user prompt).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	Turn int32 `protobuf:"varint,4,opt,name=turn,proto3" json:"turn,omitempty"`
+	// Role identifies whether this message is from the user, assistant, or tool executor.
+	// +kubebuilder:validation:Enum=user;assistant;tool
+	Role SessionMessageRole `protobuf:"varint,5,opt,name=role,proto3,enum=evalrunner.v1alpha1.SessionMessageRole" json:"role,omitempty"`
+	// Text holds the natural-language prompt content of a user message.
+	// +optional
+	Text          string `protobuf:"bytes,6,opt,name=text,proto3" json:"text,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1496,21 +1625,42 @@ func (x *SessionMessageSpec) GetText() string {
 	return ""
 }
 
-// SessionMessageStatus records the observed processing state, outputs, and metrics for a SessionMessage.
+// SessionMessageStatus records the observed processing state, controller-produced outputs, and metrics for a SessionMessage.
 type SessionMessageStatus struct {
-	state                     protoimpl.MessageState `protogen:"open.v1"`
-	Phase                     SessionMessagePhase    `protobuf:"varint,1,opt,name=phase,proto3,enum=evalrunner.v1alpha1.SessionMessagePhase" json:"phase,omitempty"`
-	Message                   string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
-	Text                      string                 `protobuf:"bytes,3,opt,name=text,proto3" json:"text,omitempty"`
-	ToolCalls                 []*SessionToolCall     `protobuf:"bytes,4,rep,name=tool_calls,json=toolCalls,proto3" json:"tool_calls,omitempty"`
-	ToolResults               []*SessionToolResult   `protobuf:"bytes,5,rep,name=tool_results,json=toolResults,proto3" json:"tool_results,omitempty"`
-	ModelDurationMilliseconds int64                  `protobuf:"varint,6,opt,name=model_duration_milliseconds,json=modelDurationMilliseconds,proto3" json:"model_duration_milliseconds,omitempty"`
-	Tokens                    *EvalTokens            `protobuf:"bytes,7,opt,name=tokens,proto3" json:"tokens,omitempty"`
-	ActiveToolExecution       *SessionToolExecution  `protobuf:"bytes,8,opt,name=active_tool_execution,json=activeToolExecution,proto3" json:"active_tool_execution,omitempty"`
-	StartedAt                 *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
-	FinishedAt                *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=finished_at,json=finishedAt,proto3" json:"finished_at,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Phase is the current lifecycle phase of this message.
+	// +optional
+	Phase SessionMessagePhase `protobuf:"varint,1,opt,name=phase,proto3,enum=evalrunner.v1alpha1.SessionMessagePhase" json:"phase,omitempty"`
+	// Message provides human-readable status or error details for this message.
+	// +optional
+	Message string `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
+	// Text holds the natural-language content generated by the model for an assistant message.
+	// +optional
+	Text string `protobuf:"bytes,3,opt,name=text,proto3" json:"text,omitempty"`
+	// ToolCalls holds the ordered shell commands requested by an assistant message.
+	// +optional
+	ToolCalls []*SessionToolCall `protobuf:"bytes,4,rep,name=tool_calls,json=toolCalls,proto3" json:"tool_calls,omitempty"`
+	// ToolResults holds the ordered command outputs produced for a tool message.
+	// +optional
+	ToolResults []*SessionToolResult `protobuf:"bytes,5,rep,name=tool_results,json=toolResults,proto3" json:"tool_results,omitempty"`
+	// ModelDurationMilliseconds is the wall-clock latency of the model generation call that produced an assistant message.
+	// +optional
+	ModelDurationMilliseconds int64 `protobuf:"varint,6,opt,name=model_duration_milliseconds,json=modelDurationMilliseconds,proto3" json:"model_duration_milliseconds,omitempty"`
+	// Tokens records token usage for the model call that produced an assistant message.
+	// +optional
+	Tokens *EvalTokens `protobuf:"bytes,7,opt,name=tokens,proto3" json:"tokens,omitempty"`
+	// ActiveToolExecution records the currently running asynchronous sandbox command for a tool message.
+	// Cleared once all tool calls in the message have finished.
+	// +optional
+	ActiveToolExecution *SessionToolExecution `protobuf:"bytes,8,opt,name=active_tool_execution,json=activeToolExecution,proto3" json:"active_tool_execution,omitempty"`
+	// StartedAt is the time when processing of this message started.
+	// +optional
+	StartedAt *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
+	// FinishedAt is the time when processing of this message finished.
+	// +optional
+	FinishedAt    *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=finished_at,json=finishedAt,proto3" json:"finished_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SessionMessageStatus) Reset() {
@@ -1613,7 +1763,17 @@ func (x *SessionMessageStatus) GetFinishedAt() *timestamppb.Timestamp {
 	return nil
 }
 
-// SessionMessage represents an ordered conversation entry owned by a Session.
+// SessionMessage is the Schema for the sessionmessages API.
+// Each SessionMessage represents a conversation entry owned by a Session.
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Namespaced,shortName=smsg
+// +kubebuilder:printcolumn:name="Session",type=string,JSONPath=`.spec.sessionName`
+// +kubebuilder:printcolumn:name="Seq",type=integer,JSONPath=`.spec.sequence`
+// +kubebuilder:printcolumn:name="Turn",type=integer,JSONPath=`.spec.turn`
+// +kubebuilder:printcolumn:name="Role",type=string,JSONPath=`.spec.role`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type SessionMessage struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Metadata      *ObjectMeta            `protobuf:"bytes,1,opt,name=metadata,proto3" json:"metadata,omitempty"`
@@ -1674,7 +1834,8 @@ func (x *SessionMessage) GetStatus() *SessionMessageStatus {
 	return nil
 }
 
-// SessionMessageList contains a list of SessionMessage objects.
+// SessionMessageList contains a list of SessionMessage.
+// +kubebuilder:object:root=true
 type SessionMessageList struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Metadata      *ListMeta              `protobuf:"bytes,1,opt,name=metadata,proto3" json:"metadata,omitempty"`
@@ -1885,7 +2046,7 @@ const file_proto_v1alpha1_session_proto_rawDesc = "" +
 	"\x10auth_secret_name\x18\x03 \x01(\tR\x0eauthSecretName\"\xd6\x04\n" +
 	"\vSessionSpec\x12\x19\n" +
 	"\brun_name\x18\x01 \x01(\tR\arunName\x12\x17\n" +
-	"\aeval_id\x18\x02 \x01(\tR\x06evalId\x12!\n" +
+	"\aeval_id\x18\x02 \x01(\tR\x06evalID\x12!\n" +
 	"\feval_attempt\x18\x03 \x01(\x05R\vevalAttempt\x12\x14\n" +
 	"\x05model\x18\x04 \x01(\tR\x05model\x12#\n" +
 	"\rsystem_prompt\x18\x05 \x01(\tR\fsystemPrompt\x12 \n" +
@@ -1942,7 +2103,7 @@ const file_proto_v1alpha1_session_proto_rawDesc = "" +
 	"\x14SessionToolExecution\x12\x1d\n" +
 	"\n" +
 	"call_index\x18\x01 \x01(\x05R\tcallIndex\x12!\n" +
-	"\fexecution_id\x18\x02 \x01(\tR\vexecutionId\x129\n" +
+	"\fexecution_id\x18\x02 \x01(\tR\vexecutionID\x129\n" +
 	"\n" +
 	"started_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\tstartedAt\"\xd3\x01\n" +
 	"\x12SessionMessageSpec\x12!\n" +

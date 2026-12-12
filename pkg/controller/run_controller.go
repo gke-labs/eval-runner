@@ -6096,7 +6096,7 @@ func (r *RunReconciler) reconcileAgentSessionTask(
 		sessionSpec := v1alpha1.SessionSpec{
 			RunName:     run.Name,
 			EvalID:      task.ID,
-			EvalAttempt: task.Restarts,
+			EvalAttempt: int32(task.Restarts),
 			Model:       run.Spec.Model,
 			Instruction: instruction,
 			Sandbox: v1alpha1.SessionSandboxReference{

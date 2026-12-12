@@ -15,11 +15,21 @@
 package v1alpha1
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+var (
+	_ client.Object  = (*Session)(nil)
+	_ client.Object  = (*SessionMessage)(nil)
+	_ runtime.Object = (*SessionList)(nil)
+	_ runtime.Object = (*SessionMessageList)(nil)
 )
 
 func TestSessionPhaseIsTerminal(t *testing.T) {
@@ -63,7 +73,7 @@ func TestSessionMessagePhaseIsTerminal(t *testing.T) {
 
 func TestSessionSpecLabels(t *testing.T) {
 	spec := SessionSpec{RunName: "run-123"}
-	want := map[string]string{LabelSessionRun: "run-123"}
+	want := map[string]string{"evalrunner.gke-labs.dev/run-name": "run-123"}
 	if got := spec.Labels(); !reflect.DeepEqual(got, want) {
 		t.Errorf("SessionSpec.Labels() = %v, want %v", got, want)
 	}
@@ -80,8 +90,8 @@ func TestSessionMessageSpecLabels(t *testing.T) {
 		RunName:     "run-123",
 	}
 	want := map[string]string{
-		LabelSession:    "session-1",
-		LabelSessionRun: "run-123",
+		"evalrunner.gke-labs.dev/session":  "session-1",
+		"evalrunner.gke-labs.dev/run-name": "run-123",
 	}
 	if got := spec.Labels(); !reflect.DeepEqual(got, want) {
 		t.Errorf("SessionMessageSpec.Labels() = %v, want %v", got, want)
@@ -161,5 +171,107 @@ func TestSessionAndMessageDeepCopy(t *testing.T) {
 	}
 	if !message.Status.ActiveToolExecution.StartedAt.Equal(&nowMicro) {
 		t.Errorf("DeepCopy mutated original ActiveToolExecution.StartedAt")
+	}
+	if _, ok := session.DeepCopyObject().(*Session); !ok {
+		t.Errorf("Session.DeepCopyObject() did not return *Session")
+	}
+	if _, ok := message.DeepCopyObject().(*SessionMessage); !ok {
+		t.Errorf("SessionMessage.DeepCopyObject() did not return *SessionMessage")
+	}
+}
+
+func TestSessionAndMessageJSONWireCompatibility(t *testing.T) {
+	testCases := []struct {
+		name   string
+		golden string
+		target func() any
+	}{
+		{
+			name: "Session",
+			golden: `{
+				"apiVersion": "evalrunner.gke-labs.dev/v1alpha1",
+				"kind": "Session",
+				"metadata": {"name": "session-1", "namespace": "eval-runner"},
+				"spec": {
+					"runName": "run-1",
+					"evalID": "eval/one",
+					"evalAttempt": 2,
+					"model": "google/gemini-2.5-flash",
+					"systemPrompt": "Be concise.",
+					"instruction": "Solve task.",
+					"sandbox": {"name": "sb-1", "namespace": "eval-runner-sandbox", "authSecretName": "auth-1"},
+					"workingDir": "/workspace",
+					"env": {"FOO": "BAR"},
+					"maxSteps": 10,
+					"maxOutputBytes": 4096,
+					"commandTimeoutSeconds": 60,
+					"deadline": "2026-12-02T12:30:00Z"
+				},
+				"status": {
+					"phase": "Running",
+					"outcome": "Completed",
+					"message": "active",
+					"turns": 2,
+					"messageCount": 4,
+					"tokens": {"input": 100, "output": 50, "total": 150, "cacheRead": 20},
+					"modelDurationMilliseconds": 1200,
+					"toolDurationMilliseconds": 300,
+					"durationMilliseconds": 1500,
+					"startedAt": "2026-12-02T12:00:00Z"
+				}
+			}`,
+			target: func() any { return &Session{} },
+		},
+		{
+			name: "SessionMessage",
+			golden: `{
+				"apiVersion": "evalrunner.gke-labs.dev/v1alpha1",
+				"kind": "SessionMessage",
+				"metadata": {"name": "session-1-0000", "namespace": "eval-runner"},
+				"spec": {
+					"sessionName": "session-1",
+					"runName": "run-1",
+					"sequence": 0,
+					"role": "user",
+					"text": "Solve task."
+				},
+				"status": {
+					"phase": "Pending",
+					"toolCalls": [{"id": "call-1", "command": "ls"}],
+					"toolResults": [{"id": "call-1", "command": "ls", "output": "ok", "exitCode": 0}],
+					"activeToolExecution": {
+						"callIndex": 0,
+						"executionID": "session-1-0002-t00",
+						"startedAt": "2026-12-02T12:00:01.250000Z"
+					},
+					"startedAt": "2026-12-02T12:00:00Z"
+				}
+			}`,
+			target: func() any { return &SessionMessage{} },
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			object := testCase.target()
+			if err := json.Unmarshal([]byte(testCase.golden), object); err != nil {
+				t.Fatalf("json.Unmarshal golden %s: %v", testCase.name, err)
+			}
+			encoded, err := json.Marshal(object)
+			if err != nil {
+				t.Fatalf("json.Marshal %s: %v", testCase.name, err)
+			}
+
+			var wantMap, gotMap map[string]any
+			if err := json.Unmarshal([]byte(testCase.golden), &wantMap); err != nil {
+				t.Fatalf("json.Unmarshal golden map: %v", err)
+			}
+			if err := json.Unmarshal(encoded, &gotMap); err != nil {
+				t.Fatalf("json.Unmarshal encoded map: %v", err)
+			}
+			if !reflect.DeepEqual(gotMap, wantMap) {
+				t.Errorf("%s JSON round-trip mismatch: got %s, want %s", testCase.name, encoded, testCase.golden)
+			}
+		})
 	}
 }

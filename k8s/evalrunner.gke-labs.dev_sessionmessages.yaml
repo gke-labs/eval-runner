@@ -92,6 +92,7 @@ spec:
               sequence:
                 description: Sequence is the zero-based monotonically increasing index
                   of this message within the Session.
+                format: int32
                 minimum: 0
                 type: integer
               sessionName:
@@ -105,6 +106,7 @@ spec:
               turn:
                 description: Turn is the one-based agent loop turn number associated
                   with this message (0 for the initial user prompt).
+                format: int32
                 minimum: 0
                 type: integer
             required:
@@ -124,6 +126,7 @@ spec:
                   callIndex:
                     description: CallIndex is the zero-based index into the preceding
                       assistant message's status.toolCalls currently executing.
+                    format: int32
                     minimum: 0
                     type: integer
                   executionID:
@@ -233,6 +236,7 @@ spec:
                     exitCode:
                       description: ExitCode is the process exit status returned by
                         the sandbox command.
+                      format: int32
                       type: integer
                     id:
                       description: ID correlates this result with the corresponding

@@ -78,6 +78,7 @@ spec:
               commandTimeoutSeconds:
                 description: CommandTimeoutSeconds limits the duration in seconds
                   for each individual tool command (0 uses agent.DefaultCommandTimeout).
+                format: int32
                 minimum: 0
                 type: integer
               deadline:
@@ -94,6 +95,7 @@ spec:
               evalAttempt:
                 description: EvalAttempt is the zero-based eval restart attempt index
                   for this Session.
+                format: int32
                 minimum: 0
                 type: integer
               evalID:
@@ -107,11 +109,13 @@ spec:
               maxOutputBytes:
                 description: MaxOutputBytes limits the byte budget for each tool command
                   output before truncation (0 uses agent.DefaultMaxOutputBytes).
+                format: int32
                 minimum: 0
                 type: integer
               maxSteps:
                 description: MaxSteps limits the maximum number of model turns for
                   this session (0 uses agent.DefaultMaxSteps).
+                format: int32
                 minimum: 0
                 type: integer
               model:
@@ -233,6 +237,7 @@ spec:
               messageCount:
                 description: MessageCount is the total number of SessionMessage objects
                   recorded for this session.
+                format: int32
                 type: integer
               modelDurationMilliseconds:
                 description: ModelDurationMilliseconds is the cumulative wall-clock
@@ -290,6 +295,7 @@ spec:
               turns:
                 description: Turns is the number of assistant model turns completed
                   by this session so far.
+                format: int32
                 type: integer
             type: object
         type: object

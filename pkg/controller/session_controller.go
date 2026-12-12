@@ -212,7 +212,7 @@ func (r *SessionReconciler) Reconcile(ctx context.Context, request reconcile.Req
 		}
 	}
 
-	maxSteps := session.Spec.MaxSteps
+	maxSteps := int(session.Spec.MaxSteps)
 	if maxSteps <= 0 {
 		maxSteps = agent.DefaultMaxSteps
 	}
@@ -268,7 +268,7 @@ func (r *SessionReconciler) scheduleNextModelTurn(
 		SessionName: session.Name,
 		RunName:     session.Spec.RunName,
 		Sequence:    lastMessage.Spec.Sequence + 1,
-		Turn:        completedTurns + 1,
+		Turn:        int32(completedTurns + 1),
 		Role:        v1alpha1.SessionMessageRoleAssistant,
 	}
 	assistantMessage, err := r.ensureSessionMessage(ctx, session, assistantSpec)
@@ -287,7 +287,7 @@ func (r *SessionReconciler) ensureSessionMessage(
 	session *v1alpha1.Session,
 	spec v1alpha1.SessionMessageSpec,
 ) (*v1alpha1.SessionMessage, error) {
-	messageName := SessionMessageName(session.Name, spec.Sequence)
+	messageName := SessionMessageName(session.Name, int(spec.Sequence))
 	message := &v1alpha1.SessionMessage{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      messageName,
@@ -427,8 +427,8 @@ func applySessionMetrics(sessionStatus *v1alpha1.SessionStatus, messages []v1alp
 		}
 	}
 
-	sessionStatus.Turns = turns
-	sessionStatus.MessageCount = len(messages)
+	sessionStatus.Turns = int32(turns)
+	sessionStatus.MessageCount = int32(len(messages))
 	if inputTokens > 0 || outputTokens > 0 {
 		sessionStatus.Tokens = &v1alpha1.EvalTokens{
 			Input:  inputTokens,
@@ -460,7 +460,7 @@ func countCompletedAssistantTurns(messages []v1alpha1.SessionMessage) int {
 	return turns
 }
 
-func findPrecedingAssistantMessage(messages []v1alpha1.SessionMessage, toolSequence int) (v1alpha1.SessionMessage, bool) {
+func findPrecedingAssistantMessage(messages []v1alpha1.SessionMessage, toolSequence int32) (v1alpha1.SessionMessage, bool) {
 	for i := len(messages) - 1; i >= 0; i-- {
 		if messages[i].Spec.Sequence < toolSequence && messages[i].Spec.Role == v1alpha1.SessionMessageRoleAssistant {
 			return messages[i], true
@@ -533,7 +533,7 @@ func buildAgentMessagesFromSessionMessages(messages []v1alpha1.SessionMessage) [
 						ID:                   result.ID,
 						Command:              result.Command,
 						Output:               result.Output,
-						ExitCode:             result.ExitCode,
+						ExitCode:             int(result.ExitCode),
 						DurationMilliseconds: result.DurationMilliseconds,
 					}
 				}
@@ -599,7 +599,7 @@ func buildAgentOutcomeFromSession(session *v1alpha1.Session, messages []v1alpha1
 						ID:                   toolResult.ID,
 						Command:              toolResult.Command,
 						Output:               toolResult.Output,
-						ExitCode:             toolResult.ExitCode,
+						ExitCode:             int(toolResult.ExitCode),
 						DurationMilliseconds: toolResult.DurationMilliseconds,
 					}
 				}

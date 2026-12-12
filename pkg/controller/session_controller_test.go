@@ -242,7 +242,7 @@ func TestSessionReconciler_MultiTurnSuccess(t *testing.T) {
 		v1alpha1.SessionMessageRoleAssistant,
 	}
 	for i, message := range messageList.Items {
-		if message.Spec.Sequence != i {
+		if message.Spec.Sequence != int32(i) {
 			t.Errorf("message[%d] sequence = %d, want %d", i, message.Spec.Sequence, i)
 		}
 		if message.Spec.Role != wantRoles[i] {

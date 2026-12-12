@@ -17,7 +17,19 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
+export GOTOOLCHAIN=auto
+
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "${REPO_ROOT}"
 
-protoc --go_out=. --go_opt=paths=source_relative proto/v1alpha1/session.proto
+PLUGIN_DIR="$(mktemp -d)"
+trap 'rm -rf "${PLUGIN_DIR}"' EXIT
+go build -o "${PLUGIN_DIR}/protoc-gen-k8s-crd" ./cmd/protoc-gen-k8s-crd
+
+# Emit a FileDescriptorSet via -o because ap's protoc wrapper rejects unregistered --<name>_out plugin flags.
+protoc --go_out=. --go_opt=paths=source_relative --include_imports --include_source_info "-o${PLUGIN_DIR}/session.pb" proto/v1alpha1/session.proto
+
+"${PLUGIN_DIR}/protoc-gen-k8s-crd" --descriptor-set="${PLUGIN_DIR}/session.pb" --file=proto/v1alpha1/session.proto --out=api/v1alpha1 --opt=package=v1alpha1,external_type=evalrunner.v1alpha1.EvalTokens=EvalTokens
+
+# Re-run CRD YAML generation so k8s/*.yaml always reflects newly generated proto CRD types.
+"${REPO_ROOT}/dev/tasks/generate-crds"

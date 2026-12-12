@@ -74,73 +74,194 @@ message EvalTokens {
 // SessionPhase represents the lifecycle phase of a Session.
 enum SessionPhase {
   SESSION_PHASE_UNSPECIFIED = 0;
+
+  // SessionPhasePending indicates the session was created and has not started executing yet.
   SESSION_PHASE_PENDING = 1;
+
+  // SessionPhaseRunning indicates the session's controller-hosted agent loop is actively executing.
   SESSION_PHASE_RUNNING = 2;
+
+  // SessionPhaseSucceeded indicates the session completed without a fatal model or infrastructure error.
   SESSION_PHASE_SUCCEEDED = 3;
+
+  // SessionPhaseFailed indicates the session terminated due to a model, infrastructure, or deadline error.
   SESSION_PHASE_FAILED = 4;
+
+  // SessionPhaseCanceled indicates the session was canceled before completing.
   SESSION_PHASE_CANCELED = 5;
 }
 
 // SessionOutcome classifies why a Session reached a terminal phase.
 enum SessionOutcome {
   SESSION_OUTCOME_UNSPECIFIED = 0;
+
+  // SessionOutcomeCompleted indicates the model returned a turn without tool calls.
   SESSION_OUTCOME_COMPLETED = 1;
+
+  // SessionOutcomeMaxSteps indicates the session reached its configured maximum turn limit.
   SESSION_OUTCOME_MAX_STEPS = 2;
+
+  // SessionOutcomeDeadlineExceeded indicates the session reached its deadline before completing.
   SESSION_OUTCOME_DEADLINE_EXCEEDED = 3;
+
+  // SessionOutcomeModelError indicates the model returned an error or invalid response.
   SESSION_OUTCOME_MODEL_ERROR = 4;
+
+  // SessionOutcomeCanceled indicates the session was canceled before completing.
   SESSION_OUTCOME_CANCELED = 5;
+
+  // SessionOutcomeFailed indicates the session failed due to an infrastructure or configuration error.
   SESSION_OUTCOME_FAILED = 6;
 }
 
 // SessionSandboxReference identifies the target Sandbox backing tool execution for a Session.
 message SessionSandboxReference {
+  // Name is the name of the target Sandbox resource.
+  // +kubebuilder:validation:Required
   string name = 1;
+
+  // Namespace is the namespace containing the target Sandbox resource.
+  // If empty, defaults to the controller's configured sandbox namespace.
+  // +optional
   string namespace = 2;
+
+  // AuthSecretName is the name of the Secret in the Session's namespace holding the sandboxd auth token.
+  // +optional
   string auth_secret_name = 3;
 }
 
-// SessionSpec defines the immutable desired inputs for running an agent Session.
+// SessionSpec defines the immutable desired inputs for running a controller-hosted agent Session.
 message SessionSpec {
+  // RunName is the name of the owning Run resource in the same namespace, if any.
+  // +optional
   string run_name = 1;
-  string eval_id = 2;
+
+  // EvalID is the manifest eval identifier within the owning Run, if any.
+  // +optional
+  string eval_id = 2 [json_name = "evalID"];
+
+  // EvalAttempt is the zero-based eval restart attempt index for this Session.
+  // +kubebuilder:validation:Minimum=0
+  // +optional
   int32 eval_attempt = 3;
+
+  // Model is the LLM model identifier used for this session (for example, google/gemini-2.5-flash or mockllm/model).
+  // +kubebuilder:validation:Required
   string model = 4;
+
+  // SystemPrompt is the optional system instruction provided to the model on every turn.
+  // +optional
   string system_prompt = 5;
+
+  // Instruction is the initial user prompt assigned to the agent session.
+  // +kubebuilder:validation:Required
   string instruction = 6;
+
+  // Sandbox identifies the target Sandbox where agent tool commands are executed.
+  // +kubebuilder:validation:Required
   SessionSandboxReference sandbox = 7;
+
+  // WorkingDir is the working directory inside the sandbox for agent tool commands.
+  // +optional
   string working_dir = 8;
+
+  // Env specifies additional environment variables passed to agent tool commands in the sandbox.
+  // +optional
   map<string, string> env = 9;
+
+  // MaxSteps limits the maximum number of model turns for this session (0 uses agent.DefaultMaxSteps).
+  // +kubebuilder:validation:Minimum=0
+  // +optional
   int32 max_steps = 10;
+
+  // MaxOutputBytes limits the byte budget for each tool command output before truncation (0 uses agent.DefaultMaxOutputBytes).
+  // +kubebuilder:validation:Minimum=0
+  // +optional
   int32 max_output_bytes = 11;
+
+  // CommandTimeoutSeconds limits the duration in seconds for each individual tool command (0 uses agent.DefaultCommandTimeout).
+  // +kubebuilder:validation:Minimum=0
+  // +optional
   int32 command_timeout_seconds = 12;
+
+  // Deadline is the absolute time by which the session must stop.
+  // +optional
   google.protobuf.Timestamp deadline = 13;
 }
 
 // SessionStatus defines the observed progress, resource usage, and terminal outcome of a Session.
 message SessionStatus {
+  // Phase is the current lifecycle phase of the session.
+  // +optional
   SessionPhase phase = 1;
+
+  // Outcome classifies why the session reached a terminal phase.
+  // +optional
   SessionOutcome outcome = 2;
+
+  // Message provides human-readable details about the current phase, error, or terminal outcome.
+  // +optional
   string message = 3;
+
+  // Conditions track high-level readiness and state transitions of the session.
+  // +optional
   repeated Condition conditions = 4;
+
+  // Turns is the number of assistant model turns completed by this session so far.
+  // +optional
   int32 turns = 5;
+
+  // MessageCount is the total number of SessionMessage objects recorded for this session.
+  // +optional
   int32 message_count = 6;
+
+  // Tokens records cumulative token usage across all model turns in this session.
+  // +optional
   EvalTokens tokens = 7;
+
+  // ModelDurationMilliseconds is the cumulative wall-clock time spent waiting on model generation calls.
+  // +optional
   int64 model_duration_milliseconds = 8;
+
+  // ToolDurationMilliseconds is the cumulative wall-clock time spent executing sandbox tool commands.
+  // +optional
   int64 tool_duration_milliseconds = 9;
+
+  // DurationMilliseconds is the total elapsed wall-clock duration of the session in milliseconds.
+  // +optional
   int64 duration_milliseconds = 10;
+
+  // StartedAt is the time when the session began executing.
+  // +optional
   google.protobuf.Timestamp started_at = 11;
+
+  // FinishedAt is the time when the session reached a terminal phase.
+  // +optional
   google.protobuf.Timestamp finished_at = 12;
+
+  // ObservedAt is the time when the session controller last updated status for this session.
+  // +optional
   google.protobuf.Timestamp observed_at = 13;
 }
 
-// Session represents a single controller-hosted agent loop executing against a Sandbox.
+// Session is the Schema for the sessions API.
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Namespaced,shortName=sess
+// +kubebuilder:printcolumn:name="Run",type=string,JSONPath=`.spec.runName`
+// +kubebuilder:printcolumn:name="Eval",type=string,JSONPath=`.spec.evalID`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Outcome",type=string,JSONPath=`.status.outcome`
+// +kubebuilder:printcolumn:name="Turns",type=integer,JSONPath=`.status.turns`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 message Session {
   ObjectMeta metadata = 1;
   SessionSpec spec = 2;
   SessionStatus status = 3;
 }
 
-// SessionList contains a list of Session objects.
+// SessionList contains a list of Session.
+// +kubebuilder:object:root=true
 message SessionList {
   ListMeta metadata = 1;
   repeated Session items = 2;
@@ -149,75 +270,181 @@ message SessionList {
 // SessionMessageRole identifies the sender role of a SessionMessage in the conversation.
 enum SessionMessageRole {
   SESSION_MESSAGE_ROLE_UNSPECIFIED = 0;
+
+  // SessionMessageRoleUser represents a user instruction or follow-up message.
+  // +k8s:crd:value=user
   SESSION_MESSAGE_ROLE_USER = 1;
+
+  // SessionMessageRoleAssistant represents a model-generated assistant turn.
+  // +k8s:crd:value=assistant
   SESSION_MESSAGE_ROLE_ASSISTANT = 2;
+
+  // SessionMessageRoleTool represents the results of executing tool calls requested by an assistant turn.
+  // +k8s:crd:value=tool
   SESSION_MESSAGE_ROLE_TOOL = 3;
 }
 
 // SessionMessagePhase represents the lifecycle phase of a SessionMessage.
 enum SessionMessagePhase {
   SESSION_MESSAGE_PHASE_UNSPECIFIED = 0;
+
+  // SessionMessagePhasePending indicates the message has been created and is awaiting processing.
   SESSION_MESSAGE_PHASE_PENDING = 1;
+
+  // SessionMessagePhaseRunning indicates the message is currently being executed.
   SESSION_MESSAGE_PHASE_RUNNING = 2;
+
+  // SessionMessagePhaseCompleted indicates the message has been finalized and persisted.
   SESSION_MESSAGE_PHASE_COMPLETED = 3;
+
+  // SessionMessagePhaseFailed indicates processing of this message failed.
   SESSION_MESSAGE_PHASE_FAILED = 4;
 }
 
 // SessionToolCall represents a bash command execution requested by the model in an assistant message.
 message SessionToolCall {
+  // ID is the provider-assigned identifier correlating this call with its tool result.
+  // +optional
   string id = 1;
+
+  // Command is the shell command requested by the model.
+  // +kubebuilder:validation:Required
   string command = 2;
+
+  // Opaque preserves provider-specific metadata (such as thought signatures) required when replaying history to the model.
+  // +optional
   string opaque = 3;
 }
 
 // SessionToolResult represents the outcome of executing one tool call in the target sandbox.
 message SessionToolResult {
+  // ID correlates this result with the corresponding SessionToolCall.ID.
+  // +optional
   string id = 1;
+
+  // Command is the shell command that was executed.
+  // +optional
   string command = 2;
+
+  // Output is the combined stdout/stderr output (truncated to MaxOutputBytes if necessary).
+  // +optional
   string output = 3;
+
+  // ExitCode is the process exit status returned by the sandbox command.
   int32 exit_code = 4;
+
+  // DurationMilliseconds is the wall-clock duration of the command execution in milliseconds.
+  // +optional
   int64 duration_milliseconds = 5;
 }
 
 // SessionToolExecution tracks an in-flight asynchronous sandbox command for a tool SessionMessage.
 message SessionToolExecution {
+  // CallIndex is the zero-based index into the preceding assistant message's status.toolCalls currently executing.
+  // +kubebuilder:validation:Minimum=0
   int32 call_index = 1;
-  string execution_id = 2;
+
+  // ExecutionID is the deterministic sandboxd async execution identifier passed to StartAsync/PollAsync.
+  // +kubebuilder:validation:Required
+  string execution_id = 2 [json_name = "executionID"];
+
+  // StartedAt is the time when this tool command was started via StartAsync.
+  // +optional
+  // +k8s:crd:type=metav1.MicroTime
   google.protobuf.Timestamp started_at = 3;
 }
 
 // SessionMessageSpec defines the immutable inputs for a conversation entry recorded for a Session.
 message SessionMessageSpec {
+  // SessionName is the name of the parent Session resource in the same namespace.
+  // +kubebuilder:validation:Required
   string session_name = 1;
+
+  // RunName is the name of the Run owning the parent Session, if any.
+  // +optional
   string run_name = 2;
+
+  // Sequence is the zero-based monotonically increasing index of this message within the Session.
+  // +kubebuilder:validation:Minimum=0
   int32 sequence = 3;
+
+  // Turn is the one-based agent loop turn number associated with this message (0 for the initial user prompt).
+  // +kubebuilder:validation:Minimum=0
+  // +optional
   int32 turn = 4;
+
+  // Role identifies whether this message is from the user, assistant, or tool executor.
+  // +kubebuilder:validation:Enum=user;assistant;tool
   SessionMessageRole role = 5;
+
+  // Text holds the natural-language prompt content of a user message.
+  // +optional
   string text = 6;
 }
 
-// SessionMessageStatus records the observed processing state, outputs, and metrics for a SessionMessage.
+// SessionMessageStatus records the observed processing state, controller-produced outputs, and metrics for a SessionMessage.
 message SessionMessageStatus {
+  // Phase is the current lifecycle phase of this message.
+  // +optional
   SessionMessagePhase phase = 1;
+
+  // Message provides human-readable status or error details for this message.
+  // +optional
   string message = 2;
+
+  // Text holds the natural-language content generated by the model for an assistant message.
+  // +optional
   string text = 3;
+
+  // ToolCalls holds the ordered shell commands requested by an assistant message.
+  // +optional
   repeated SessionToolCall tool_calls = 4;
+
+  // ToolResults holds the ordered command outputs produced for a tool message.
+  // +optional
   repeated SessionToolResult tool_results = 5;
+
+  // ModelDurationMilliseconds is the wall-clock latency of the model generation call that produced an assistant message.
+  // +optional
   int64 model_duration_milliseconds = 6;
+
+  // Tokens records token usage for the model call that produced an assistant message.
+  // +optional
   EvalTokens tokens = 7;
+
+  // ActiveToolExecution records the currently running asynchronous sandbox command for a tool message.
+  // Cleared once all tool calls in the message have finished.
+  // +optional
   SessionToolExecution active_tool_execution = 8;
+
+  // StartedAt is the time when processing of this message started.
+  // +optional
   google.protobuf.Timestamp started_at = 9;
+
+  // FinishedAt is the time when processing of this message finished.
+  // +optional
   google.protobuf.Timestamp finished_at = 10;
 }
 
-// SessionMessage represents an ordered conversation entry owned by a Session.
+// SessionMessage is the Schema for the sessionmessages API.
+// Each SessionMessage represents a conversation entry owned by a Session.
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Namespaced,shortName=smsg
+// +kubebuilder:printcolumn:name="Session",type=string,JSONPath=`.spec.sessionName`
+// +kubebuilder:printcolumn:name="Seq",type=integer,JSONPath=`.spec.sequence`
+// +kubebuilder:printcolumn:name="Turn",type=integer,JSONPath=`.spec.turn`
+// +kubebuilder:printcolumn:name="Role",type=string,JSONPath=`.spec.role`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 message SessionMessage {
   ObjectMeta metadata = 1;
   SessionMessageSpec spec = 2;
   SessionMessageStatus status = 3;
 }
 
-// SessionMessageList contains a list of SessionMessage objects.
+// SessionMessageList contains a list of SessionMessage.
+// +kubebuilder:object:root=true
 message SessionMessageList {
   ListMeta metadata = 1;
   repeated SessionMessage items = 2;
