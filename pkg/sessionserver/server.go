@@ -203,93 +203,101 @@ func apiGroupDescriptor() metav1.APIGroup {
 func (s *Server) routeResource(w http.ResponseWriter, req *http.Request, segments []string) {
 	switch len(segments) {
 	case 1:
-		// Cluster-scoped collection: /apis/<group>/<version>/<resource>
-		kind, ok := kindForResource(segments[0])
-		if !ok {
-			writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(segments[0]), segments[0]))
-			return
-		}
-		if req.Method != http.MethodGet {
-			writeStatusError(w, apierrors.NewMethodNotSupported(groupResourceForKind(kind), req.Method))
-			return
-		}
-		s.handleListOrWatch(w, req, kind, "")
-
+		s.routeClusterResource(w, req, segments[0])
 	case 3:
-		// Namespaced collection: /apis/<group>/<version>/namespaces/<namespace>/<resource>
-		if segments[0] != "namespaces" || segments[1] == "" {
-			writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(KindSession), req.URL.Path))
-			return
-		}
-		namespace := segments[1]
-		kind, ok := kindForResource(segments[2])
-		if !ok {
-			writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(segments[2]), segments[2]))
-			return
-		}
-		switch req.Method {
-		case http.MethodGet:
-			s.handleListOrWatch(w, req, kind, namespace)
-		case http.MethodPost:
-			s.handleCreate(w, req, kind, namespace)
-		case http.MethodDelete:
-			s.handleDeleteCollection(w, req, kind, namespace)
-		default:
-			writeStatusError(w, apierrors.NewMethodNotSupported(groupResourceForKind(kind), req.Method))
-		}
-
+		s.routeNamespacedCollection(w, req, segments)
 	case 4:
-		// Single object: /apis/<group>/<version>/namespaces/<namespace>/<resource>/<name>
-		if segments[0] != "namespaces" || segments[1] == "" || segments[3] == "" {
-			writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(KindSession), req.URL.Path))
-			return
-		}
-		namespace := segments[1]
-		kind, ok := kindForResource(segments[2])
-		if !ok {
-			writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(segments[2]), segments[2]))
-			return
-		}
-		name := segments[3]
-		switch req.Method {
-		case http.MethodGet:
-			s.handleGet(w, req, kind, namespace, name)
-		case http.MethodPut:
-			s.handleUpdate(w, req, kind, namespace, name, false)
-		case http.MethodPatch:
-			s.handlePatch(w, req, kind, namespace, name, false)
-		case http.MethodDelete:
-			s.handleDelete(w, req, kind, namespace, name)
-		default:
-			writeStatusError(w, apierrors.NewMethodNotSupported(groupResourceForKind(kind), req.Method))
-		}
-
+		s.routeSingleObject(w, req, segments)
 	case 5:
-		// Subresource: /apis/<group>/<version>/namespaces/<namespace>/<resource>/<name>/status
-		if segments[0] != "namespaces" || segments[1] == "" || segments[3] == "" || segments[4] != "status" {
-			writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(KindSession), req.URL.Path))
-			return
-		}
-		namespace := segments[1]
-		kind, ok := kindForResource(segments[2])
-		if !ok {
-			writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(segments[2]), segments[2]))
-			return
-		}
-		name := segments[3]
-		switch req.Method {
-		case http.MethodGet:
-			s.handleGet(w, req, kind, namespace, name)
-		case http.MethodPut:
-			s.handleUpdate(w, req, kind, namespace, name, true)
-		case http.MethodPatch:
-			s.handlePatch(w, req, kind, namespace, name, true)
-		default:
-			writeStatusError(w, apierrors.NewMethodNotSupported(groupResourceForKind(kind), req.Method))
-		}
-
+		s.routeStatusSubresource(w, req, segments)
 	default:
 		writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(KindSession), req.URL.Path))
+	}
+}
+
+func (s *Server) routeClusterResource(w http.ResponseWriter, req *http.Request, resource string) {
+	kind, ok := kindForResource(resource)
+	if !ok {
+		writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(resource), resource))
+		return
+	}
+	if req.Method != http.MethodGet {
+		writeStatusError(w, apierrors.NewMethodNotSupported(groupResourceForKind(kind), req.Method))
+		return
+	}
+	s.handleListOrWatch(w, req, kind, "")
+}
+
+func (s *Server) routeNamespacedCollection(w http.ResponseWriter, req *http.Request, segments []string) {
+	if segments[0] != "namespaces" || segments[1] == "" {
+		writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(KindSession), req.URL.Path))
+		return
+	}
+	namespace := segments[1]
+	kind, ok := kindForResource(segments[2])
+	if !ok {
+		writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(segments[2]), segments[2]))
+		return
+	}
+	switch req.Method {
+	case http.MethodGet:
+		s.handleListOrWatch(w, req, kind, namespace)
+	case http.MethodPost:
+		s.handleCreate(w, req, kind, namespace)
+	case http.MethodDelete:
+		s.handleDeleteCollection(w, req, kind, namespace)
+	default:
+		writeStatusError(w, apierrors.NewMethodNotSupported(groupResourceForKind(kind), req.Method))
+	}
+}
+
+func (s *Server) routeSingleObject(w http.ResponseWriter, req *http.Request, segments []string) {
+	if segments[0] != "namespaces" || segments[1] == "" || segments[3] == "" {
+		writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(KindSession), req.URL.Path))
+		return
+	}
+	namespace := segments[1]
+	kind, ok := kindForResource(segments[2])
+	if !ok {
+		writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(segments[2]), segments[2]))
+		return
+	}
+	name := segments[3]
+	switch req.Method {
+	case http.MethodGet:
+		s.handleGet(w, req, kind, namespace, name)
+	case http.MethodPut:
+		s.handleUpdate(w, req, kind, namespace, name, false)
+	case http.MethodPatch:
+		s.handlePatch(w, req, kind, namespace, name, false)
+	case http.MethodDelete:
+		s.handleDelete(w, req, kind, namespace, name)
+	default:
+		writeStatusError(w, apierrors.NewMethodNotSupported(groupResourceForKind(kind), req.Method))
+	}
+}
+
+func (s *Server) routeStatusSubresource(w http.ResponseWriter, req *http.Request, segments []string) {
+	if segments[0] != "namespaces" || segments[1] == "" || segments[3] == "" || segments[4] != "status" {
+		writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(KindSession), req.URL.Path))
+		return
+	}
+	namespace := segments[1]
+	kind, ok := kindForResource(segments[2])
+	if !ok {
+		writeStatusError(w, apierrors.NewNotFound(groupResourceForKind(segments[2]), segments[2]))
+		return
+	}
+	name := segments[3]
+	switch req.Method {
+	case http.MethodGet:
+		s.handleGet(w, req, kind, namespace, name)
+	case http.MethodPut:
+		s.handleUpdate(w, req, kind, namespace, name, true)
+	case http.MethodPatch:
+		s.handlePatch(w, req, kind, namespace, name, true)
+	default:
+		writeStatusError(w, apierrors.NewMethodNotSupported(groupResourceForKind(kind), req.Method))
 	}
 }
 
@@ -347,34 +355,17 @@ func (s *Server) handleList(w http.ResponseWriter, req *http.Request, kind, name
 }
 
 func (s *Server) handleWatch(w http.ResponseWriter, req *http.Request, kind, namespace string, query url.Values) {
-	labelSelector, fieldSelector, err := parseSelectors(query)
+	watchOptions, timeout, err := parseWatchRequest(kind, namespace, query)
 	if err != nil {
 		writeStatusError(w, err)
 		return
 	}
 
-	watchOptions := WatchOptions{
-		Kind:                kind,
-		Namespace:           namespace,
-		ResourceVersion:     query.Get("resourceVersion"),
-		LabelSelector:       labelSelector,
-		FieldSelector:       fieldSelector,
-		SendInitialEvents:   isTruthyQuery(query.Get("sendInitialEvents")),
-		AllowWatchBookmarks: isTruthyQuery(query.Get("allowWatchBookmarks")),
-	}
-
 	watchCtx := req.Context()
-	var cancel context.CancelFunc
-	if rawTimeout := query.Get("timeoutSeconds"); rawTimeout != "" {
-		seconds, parseErr := strconv.ParseInt(rawTimeout, 10, 64)
-		if parseErr != nil || seconds < 0 {
-			writeStatusError(w, apierrors.NewBadRequest(fmt.Sprintf("invalid timeoutSeconds %q", rawTimeout)))
-			return
-		}
-		if seconds > 0 {
-			watchCtx, cancel = context.WithTimeout(watchCtx, time.Duration(seconds)*time.Second)
-			defer cancel()
-		}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		watchCtx, cancel = context.WithTimeout(watchCtx, timeout)
+		defer cancel()
 	}
 
 	stream, err := s.store.StartWatch(watchCtx, watchOptions)
@@ -384,6 +375,36 @@ func (s *Server) handleWatch(w http.ResponseWriter, req *http.Request, kind, nam
 	}
 	defer stream.Close()
 
+	streamWatchEvents(watchCtx, w, stream)
+}
+
+func parseWatchRequest(kind, namespace string, query url.Values) (WatchOptions, time.Duration, error) {
+	labelSelector, fieldSelector, err := parseSelectors(query)
+	if err != nil {
+		return WatchOptions{}, 0, err
+	}
+
+	var timeout time.Duration
+	if rawTimeout := query.Get("timeoutSeconds"); rawTimeout != "" {
+		seconds, parseErr := strconv.ParseInt(rawTimeout, 10, 64)
+		if parseErr != nil || seconds < 0 {
+			return WatchOptions{}, 0, apierrors.NewBadRequest(fmt.Sprintf("invalid timeoutSeconds %q", rawTimeout))
+		}
+		timeout = time.Duration(seconds) * time.Second
+	}
+
+	return WatchOptions{
+		Kind:                kind,
+		Namespace:           namespace,
+		ResourceVersion:     query.Get("resourceVersion"),
+		LabelSelector:       labelSelector,
+		FieldSelector:       fieldSelector,
+		SendInitialEvents:   isTruthyQuery(query.Get("sendInitialEvents")),
+		AllowWatchBookmarks: isTruthyQuery(query.Get("allowWatchBookmarks")),
+	}, timeout, nil
+}
+
+func streamWatchEvents(ctx context.Context, w http.ResponseWriter, stream *WatchStream) {
 	flusher, _ := w.(http.Flusher)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-cache, private")
@@ -393,35 +414,17 @@ func (s *Server) handleWatch(w http.ResponseWriter, req *http.Request, kind, nam
 	}
 
 	encoder := json.NewEncoder(w)
-	writeEvent := func(eventType watch.EventType, object any) error {
-		rawObject, marshalErr := json.Marshal(object)
-		if marshalErr != nil {
-			return marshalErr
-		}
-		wireEvent := metav1.WatchEvent{
-			Type:   string(eventType),
-			Object: runtime.RawExtension{Raw: rawObject},
-		}
-		if encodeErr := encoder.Encode(&wireEvent); encodeErr != nil {
-			return encodeErr
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-		return nil
-	}
-
 	for _, initialEvent := range stream.InitialEvents() {
-		if err := writeEvent(initialEvent.Type, initialEvent.Object); err != nil {
+		if err := encodeWatchEvent(encoder, flusher, initialEvent.Type, initialEvent.Object); err != nil {
 			return
 		}
 	}
 
 	for {
-		event, ok, nextErr := stream.Next(watchCtx)
+		event, ok, nextErr := stream.Next(ctx)
 		if nextErr != nil {
 			status := statusFromError(nextErr)
-			if err := writeEvent(watch.Error, &status); err != nil {
+			if err := encodeWatchEvent(encoder, flusher, watch.Error, &status); err != nil {
 				log.Printf("sessionserver: error writing watch error event: %v", err)
 			}
 			return
@@ -429,10 +432,28 @@ func (s *Server) handleWatch(w http.ResponseWriter, req *http.Request, kind, nam
 		if !ok {
 			return
 		}
-		if err := writeEvent(event.Type, event.Object); err != nil {
+		if err := encodeWatchEvent(encoder, flusher, event.Type, event.Object); err != nil {
 			return
 		}
 	}
+}
+
+func encodeWatchEvent(encoder *json.Encoder, flusher http.Flusher, eventType watch.EventType, object any) error {
+	rawObject, err := json.Marshal(object)
+	if err != nil {
+		return err
+	}
+	wireEvent := metav1.WatchEvent{
+		Type:   string(eventType),
+		Object: runtime.RawExtension{Raw: rawObject},
+	}
+	if err := encoder.Encode(&wireEvent); err != nil {
+		return err
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+	return nil
 }
 
 func (s *Server) handleUpdate(w http.ResponseWriter, req *http.Request, kind, namespace, name string, statusOnly bool) {

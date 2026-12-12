@@ -30,7 +30,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
@@ -96,41 +95,6 @@ type DeleteOptions struct {
 	Preconditions     *metav1.Preconditions
 }
 
-// WatchOptions configures a Store.Watch subscription.
-type WatchOptions struct {
-	Kind                string
-	Namespace           string
-	ResourceVersion     string
-	LabelSelector       labels.Selector
-	FieldSelector       fields.Selector
-	SendInitialEvents   bool
-	AllowWatchBookmarks bool
-}
-
-// WatchEvent represents a single change notification emitted by Store.
-type WatchEvent struct {
-	ResourceVersion int64
-	Type            watch.EventType
-	Kind            string
-	Namespace       string
-	Name            string
-	Object          client.Object
-	PreviousObject  client.Object
-}
-
-type watchSubscriber struct {
-	events   chan WatchEvent
-	overflow atomic.Bool
-	done     chan struct{}
-	once     sync.Once
-}
-
-func (s *watchSubscriber) close() {
-	s.once.Do(func() {
-		close(s.done)
-	})
-}
-
 type listCursor struct {
 	AfterNamespace string `json:"ns"`
 	AfterName      string `json:"name"`
@@ -139,15 +103,17 @@ type listCursor struct {
 // Store persists Session and SessionMessage objects in SQLite using proto/v1alpha1
 // binary encodings and coordinates ordered watch event delivery for a single writer.
 type Store struct {
-	db             *sql.DB
-	maxWatchEvents int64
-	nowFunc        func() time.Time
+	db                 *sql.DB
+	maxWatchEvents     int64
+	compactionInterval int64
+	nowFunc            func() time.Time
 
 	writeMutex sync.Mutex
 	writeCount int64
 
 	subscribersMutex sync.RWMutex
 	subscribers      map[*watchSubscriber]struct{}
+	watchesClosed    bool
 	closed           bool
 }
 
@@ -183,12 +149,17 @@ func OpenStore(options StoreOptions) (*Store, error) {
 	if maxWatchEvents == 0 {
 		maxWatchEvents = DefaultMaxWatchEvents
 	}
+	compactionInterval := min(maxWatchEvents, watchCompactionInterval)
+	if compactionInterval < 1 {
+		compactionInterval = 1
+	}
 
 	return &Store{
-		db:             db,
-		maxWatchEvents: maxWatchEvents,
-		nowFunc:        options.Now,
-		subscribers:    make(map[*watchSubscriber]struct{}),
+		db:                 db,
+		maxWatchEvents:     maxWatchEvents,
+		compactionInterval: compactionInterval,
+		nowFunc:            options.Now,
+		subscribers:        make(map[*watchSubscriber]struct{}),
 	}, nil
 }
 
@@ -215,7 +186,7 @@ CREATE TABLE IF NOT EXISTS meta (
 	value INTEGER NOT NULL
 );
 
-INSERT OR IGNORE INTO meta (key, value) VALUES ('resource_version', 0);
+INSERT OR IGNORE INTO meta (key, value) VALUES ('resource_version', 1);
 INSERT OR IGNORE INTO meta (key, value) VALUES ('compacted_resource_version', 0);
 
 CREATE TABLE IF NOT EXISTS objects (
@@ -276,16 +247,14 @@ CREATE INDEX IF NOT EXISTS idx_watch_events_kind_rv ON watch_events (kind, rv);
 
 // Close closes all active watch subscribers and the underlying SQLite database.
 func (s *Store) Close() error {
+	s.CloseWatches()
+
 	s.subscribersMutex.Lock()
 	if s.closed {
 		s.subscribersMutex.Unlock()
 		return nil
 	}
 	s.closed = true
-	for subscriber := range s.subscribers {
-		subscriber.close()
-		delete(s.subscribers, subscriber)
-	}
 	s.subscribersMutex.Unlock()
 
 	if s.db != nil {
@@ -301,87 +270,13 @@ func (s *Store) now() time.Time {
 	return time.Now().UTC()
 }
 
-func (s *Store) subscribe() *watchSubscriber {
-	subscriber := &watchSubscriber{
-		events: make(chan WatchEvent, watchSubscriberQueueSize),
-		done:   make(chan struct{}),
-	}
-	s.subscribersMutex.Lock()
-	if s.closed {
-		subscriber.close()
-	} else {
-		s.subscribers[subscriber] = struct{}{}
-	}
-	s.subscribersMutex.Unlock()
-	return subscriber
-}
-
-func (s *Store) unsubscribe(subscriber *watchSubscriber) {
-	s.subscribersMutex.Lock()
-	delete(s.subscribers, subscriber)
-	s.subscribersMutex.Unlock()
-	subscriber.close()
-}
-
-func (s *Store) broadcast(events []WatchEvent) {
-	if len(events) == 0 {
-		return
-	}
-	s.subscribersMutex.RLock()
-	defer s.subscribersMutex.RUnlock()
-	for _, watchEvent := range events {
-		for subscriber := range s.subscribers {
-			select {
-			case <-subscriber.done:
-				continue
-			default:
-			}
-			select {
-			case subscriber.events <- watchEvent:
-			default:
-				subscriber.overflow.Store(true)
-				subscriber.close()
-			}
-		}
-	}
-}
-
 // Create persists a new Session or SessionMessage object in SQLite.
 func (s *Store) Create(ctx context.Context, kind, namespace string, input client.Object) (client.Object, error) {
-	if namespace == "" {
-		return nil, apierrors.NewBadRequest("namespace is required")
-	}
-	if err := validateKind(kind); err != nil {
+	object, err := s.prepareNewObject(kind, namespace, input)
+	if err != nil {
 		return nil, err
 	}
-
-	object := cloneObject(input)
-	if object.GetNamespace() != "" && object.GetNamespace() != namespace {
-		return nil, apierrors.NewBadRequest(fmt.Sprintf("object namespace %q does not match request namespace %q", object.GetNamespace(), namespace))
-	}
-	object.SetNamespace(namespace)
-
 	name := object.GetName()
-	if name == "" {
-		if generateName := object.GetGenerateName(); generateName != "" {
-			suffix, err := randomNameSuffix()
-			if err != nil {
-				return nil, fmt.Errorf("generating object name: %w", err)
-			}
-			name = generateName + suffix
-			object.SetName(name)
-		} else {
-			return nil, apierrors.NewBadRequest("metadata.name or metadata.generateName is required")
-		}
-	}
-
-	// Status is a subresource: ignore any status supplied on create.
-	clearStatus(object)
-	setTypeMeta(kind, object)
-	object.SetUID(types.UID(uuid.NewString()))
-	object.SetGeneration(1)
-	object.SetCreationTimestamp(metav1.NewTime(s.now().Truncate(time.Second)))
-	object.SetDeletionTimestamp(nil)
 
 	s.writeMutex.Lock()
 	defer s.writeMutex.Unlock()
@@ -411,7 +306,6 @@ func (s *Store) Create(ctx context.Context, kind, namespace string, input client
 	if err != nil {
 		return nil, err
 	}
-
 	if err := insertObjectRow(ctx, tx, kind, object, resourceVersion, data); err != nil {
 		return nil, err
 	}
@@ -435,6 +329,42 @@ func (s *Store) Create(ctx context.Context, kind, namespace string, input client
 		Object:          cloneObject(created),
 	}})
 	return created, nil
+}
+
+func (s *Store) prepareNewObject(kind, namespace string, input client.Object) (client.Object, error) {
+	if namespace == "" {
+		return nil, apierrors.NewBadRequest("namespace is required")
+	}
+	if err := validateKind(kind); err != nil {
+		return nil, err
+	}
+
+	object := cloneObject(input)
+	if object.GetNamespace() != "" && object.GetNamespace() != namespace {
+		return nil, apierrors.NewBadRequest(fmt.Sprintf("object namespace %q does not match request namespace %q", object.GetNamespace(), namespace))
+	}
+	object.SetNamespace(namespace)
+
+	if object.GetName() == "" {
+		if generateName := object.GetGenerateName(); generateName != "" {
+			suffix, err := randomNameSuffix()
+			if err != nil {
+				return nil, fmt.Errorf("generating object name: %w", err)
+			}
+			object.SetName(generateName + suffix)
+		} else {
+			return nil, apierrors.NewBadRequest("metadata.name or metadata.generateName is required")
+		}
+	}
+
+	// Status is a subresource: ignore any status supplied on create.
+	clearStatus(object)
+	setTypeMeta(kind, object)
+	object.SetUID(types.UID(uuid.NewString()))
+	object.SetGeneration(1)
+	object.SetCreationTimestamp(metav1.NewTime(s.now().Truncate(time.Second)))
+	object.SetDeletionTimestamp(nil)
+	return object, nil
 }
 
 // Get retrieves a single Session or SessionMessage by kind, namespace, and name.
@@ -477,7 +407,7 @@ func (s *Store) List(ctx context.Context, kind string, options ListOptions) (*Li
 	}
 	defer rollbackTx(tx)
 
-	currentRV, err := readMetaInt64(ctx, tx, metaKeyResourceVersion)
+	currentResourceVersion, err := readMetaInt64(ctx, tx, metaKeyResourceVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -489,7 +419,7 @@ func (s *Store) List(ctx context.Context, kind string, options ListOptions) (*Li
 
 	return &ListResult{
 		Items:           items,
-		ResourceVersion: strconv.FormatInt(currentRV, 10),
+		ResourceVersion: strconv.FormatInt(currentResourceVersion, 10),
 		Continue:        nextContinue,
 	}, nil
 }
@@ -573,8 +503,35 @@ func (s *Store) updateObject(
 	if err != nil {
 		return nil, err
 	}
+	preserveImmutableFields(kind, existing, updated, statusOnly)
 
-	// Preserve server-owned immutable fields and subresource boundaries.
+	var emitted []WatchEvent
+	if !statusOnly && !updated.GetDeletionTimestamp().IsZero() && len(updated.GetFinalizers()) == 0 {
+		events, deleteErr := s.deleteObjectImmediateInTx(ctx, tx, kind, updated, metav1.DeletePropagationBackground)
+		if deleteErr != nil {
+			return nil, deleteErr
+		}
+		if len(events) > 0 {
+			updated.SetResourceVersion(strconv.FormatInt(events[0].ResourceVersion, 10))
+		}
+		emitted = append(emitted, events...)
+	} else {
+		event, persistErr := s.persistUpdatedObjectInTx(ctx, tx, kind, existing, existingData, updated)
+		if persistErr != nil {
+			return nil, persistErr
+		}
+		emitted = append(emitted, event)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("committing update %s %s/%s: %w", kind, namespace, name, err)
+	}
+
+	s.broadcast(emitted)
+	return cloneObject(updated), nil
+}
+
+func preserveImmutableFields(kind string, existing, updated client.Object, statusOnly bool) {
 	setTypeMeta(kind, updated)
 	updated.SetName(existing.GetName())
 	updated.SetNamespace(existing.GetNamespace())
@@ -588,61 +545,52 @@ func (s *Store) updateObject(
 		updated.SetFinalizers(existing.GetFinalizers())
 		updated.SetGeneration(existing.GetGeneration())
 		copySpec(updated, existing)
-	} else {
-		copyStatus(updated, existing)
-		generation := existing.GetGeneration()
-		if specChanged(existing, updated) {
-			generation++
-		}
-		updated.SetGeneration(generation)
+		return
 	}
-
-	var emitted []WatchEvent
-
-	// If deletionTimestamp is set and all finalizers have been removed, complete deletion now.
-	if !statusOnly && !updated.GetDeletionTimestamp().IsZero() && len(updated.GetFinalizers()) == 0 {
-		events, err := s.deleteObjectImmediateInTx(ctx, tx, kind, updated, metav1.DeletePropagationBackground)
-		if err != nil {
-			return nil, err
-		}
-		emitted = append(emitted, events...)
-	} else {
-		resourceVersion, err := allocateResourceVersion(ctx, tx)
-		if err != nil {
-			return nil, err
-		}
-		updated.SetResourceVersion(strconv.FormatInt(resourceVersion, 10))
-
-		updatedData, err := marshalObjectProto(kind, updated)
-		if err != nil {
-			return nil, err
-		}
-		if err := upsertObjectRow(ctx, tx, kind, updated, resourceVersion, updatedData); err != nil {
-			return nil, err
-		}
-		if err := insertWatchEventRow(ctx, tx, resourceVersion, watch.Modified, kind, namespace, name, updatedData, existingData); err != nil {
-			return nil, err
-		}
-		if err := s.maybeCompactWatchEvents(ctx, tx, resourceVersion); err != nil {
-			return nil, err
-		}
-		emitted = append(emitted, WatchEvent{
-			ResourceVersion: resourceVersion,
-			Type:            watch.Modified,
-			Kind:            kind,
-			Namespace:       namespace,
-			Name:            name,
-			Object:          cloneObject(updated),
-			PreviousObject:  cloneObject(existing),
-		})
+	copyStatus(updated, existing)
+	generation := existing.GetGeneration()
+	if specChanged(existing, updated) {
+		generation++
 	}
+	updated.SetGeneration(generation)
+}
 
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("committing update %s %s/%s: %w", kind, namespace, name, err)
+func (s *Store) persistUpdatedObjectInTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	kind string,
+	existing client.Object,
+	existingData []byte,
+	updated client.Object,
+) (WatchEvent, error) {
+	resourceVersion, err := allocateResourceVersion(ctx, tx)
+	if err != nil {
+		return WatchEvent{}, err
 	}
+	updated.SetResourceVersion(strconv.FormatInt(resourceVersion, 10))
 
-	s.broadcast(emitted)
-	return cloneObject(updated), nil
+	updatedData, err := marshalObjectProto(kind, updated)
+	if err != nil {
+		return WatchEvent{}, err
+	}
+	if err := upsertObjectRow(ctx, tx, kind, updated, resourceVersion, updatedData); err != nil {
+		return WatchEvent{}, err
+	}
+	if err := insertWatchEventRow(ctx, tx, resourceVersion, watch.Modified, kind, updated.GetNamespace(), updated.GetName(), updatedData, existingData); err != nil {
+		return WatchEvent{}, err
+	}
+	if err := s.maybeCompactWatchEvents(ctx, tx, resourceVersion); err != nil {
+		return WatchEvent{}, err
+	}
+	return WatchEvent{
+		ResourceVersion: resourceVersion,
+		Type:            watch.Modified,
+		Kind:            kind,
+		Namespace:       updated.GetNamespace(),
+		Name:            updated.GetName(),
+		Object:          cloneObject(updated),
+		PreviousObject:  cloneObject(existing),
+	}, nil
 }
 
 // Delete removes an object (or marks it with deletionTimestamp if finalizers are present)
@@ -737,7 +685,7 @@ func (s *Store) DeleteCollection(ctx context.Context, kind, namespace string, li
 		emitted = append(emitted, events...)
 	}
 
-	currentRV, err := readMetaInt64(ctx, tx, metaKeyResourceVersion)
+	currentResourceVersion, err := readMetaInt64(ctx, tx, metaKeyResourceVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -749,7 +697,7 @@ func (s *Store) DeleteCollection(ctx context.Context, kind, namespace string, li
 	s.broadcast(emitted)
 	return &ListResult{
 		Items:           deletedItems,
-		ResourceVersion: strconv.FormatInt(currentRV, 10),
+		ResourceVersion: strconv.FormatInt(currentResourceVersion, 10),
 	}, nil
 }
 
@@ -770,41 +718,22 @@ func (s *Store) deleteLoadedObjectInTx(
 		updated.SetDeletionTimestamp(&deletionTime)
 		updated.SetGeneration(existing.GetGeneration() + 1)
 
-		resourceVersion, err := allocateResourceVersion(ctx, tx)
+		event, err := s.persistUpdatedObjectInTx(ctx, tx, kind, existing, existingData, updated)
 		if err != nil {
 			return nil, nil, err
 		}
-		updated.SetResourceVersion(strconv.FormatInt(resourceVersion, 10))
-
-		updatedData, err := marshalObjectProto(kind, updated)
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := upsertObjectRow(ctx, tx, kind, updated, resourceVersion, updatedData); err != nil {
-			return nil, nil, err
-		}
-		if err := insertWatchEventRow(ctx, tx, resourceVersion, watch.Modified, kind, updated.GetNamespace(), updated.GetName(), updatedData, existingData); err != nil {
-			return nil, nil, err
-		}
-		if err := s.maybeCompactWatchEvents(ctx, tx, resourceVersion); err != nil {
-			return nil, nil, err
-		}
-		return updated, []WatchEvent{{
-			ResourceVersion: resourceVersion,
-			Type:            watch.Modified,
-			Kind:            kind,
-			Namespace:       updated.GetNamespace(),
-			Name:            updated.GetName(),
-			Object:          cloneObject(updated),
-			PreviousObject:  cloneObject(existing),
-		}}, nil
+		return updated, []WatchEvent{event}, nil
 	}
 
 	events, err := s.deleteObjectImmediateInTx(ctx, tx, kind, existing, propagation)
 	if err != nil {
 		return nil, nil, err
 	}
-	return existing, events, nil
+	deletedResult := cloneObject(existing)
+	if len(events) > 0 {
+		deletedResult.SetResourceVersion(strconv.FormatInt(events[0].ResourceVersion, 10))
+	}
+	return deletedResult, events, nil
 }
 
 func (s *Store) deleteObjectImmediateInTx(
@@ -848,11 +777,26 @@ func (s *Store) deleteObjectImmediateInTx(
 		Object:          cloneObject(deletedObject),
 	}}
 
-	dependents, err := findDependentsInTx(ctx, tx, target.GetNamespace(), kind, string(target.GetUID()))
+	dependentEvents, err := s.handleDependentsOnDeleteInTx(ctx, tx, kind, target, propagation)
+	if err != nil {
+		return nil, err
+	}
+	return append(emitted, dependentEvents...), nil
+}
+
+func (s *Store) handleDependentsOnDeleteInTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	ownerKind string,
+	owner client.Object,
+	propagation metav1.DeletionPropagation,
+) ([]WatchEvent, error) {
+	dependents, err := findDependentsInTx(ctx, tx, owner.GetNamespace(), ownerKind, string(owner.GetUID()))
 	if err != nil {
 		return nil, err
 	}
 
+	var emitted []WatchEvent
 	for _, dependent := range dependents {
 		dependentObject, dependentData, loadErr := loadObjectInTx(ctx, tx, dependent.kind, dependent.namespace, dependent.name)
 		if apierrors.IsNotFound(loadErr) {
@@ -863,43 +807,11 @@ func (s *Store) deleteObjectImmediateInTx(
 		}
 
 		if propagation == metav1.DeletePropagationOrphan {
-			updatedDependent := cloneObject(dependentObject)
-			filteredOwners := make([]metav1.OwnerReference, 0, len(updatedDependent.GetOwnerReferences()))
-			for _, owner := range updatedDependent.GetOwnerReferences() {
-				if owner.Kind == kind && owner.UID == target.GetUID() {
-					continue
-				}
-				filteredOwners = append(filteredOwners, owner)
+			event, orphanErr := s.orphanDependentInTx(ctx, tx, dependent.kind, dependentObject, dependentData, ownerKind, owner.GetUID())
+			if orphanErr != nil {
+				return nil, orphanErr
 			}
-			updatedDependent.SetOwnerReferences(filteredOwners)
-
-			dependentRV, rvErr := allocateResourceVersion(ctx, tx)
-			if rvErr != nil {
-				return nil, rvErr
-			}
-			updatedDependent.SetResourceVersion(strconv.FormatInt(dependentRV, 10))
-			updatedData, marshalErr := marshalObjectProto(dependent.kind, updatedDependent)
-			if marshalErr != nil {
-				return nil, marshalErr
-			}
-			if err := upsertObjectRow(ctx, tx, dependent.kind, updatedDependent, dependentRV, updatedData); err != nil {
-				return nil, err
-			}
-			if err := insertWatchEventRow(ctx, tx, dependentRV, watch.Modified, dependent.kind, dependent.namespace, dependent.name, updatedData, dependentData); err != nil {
-				return nil, err
-			}
-			if err := s.maybeCompactWatchEvents(ctx, tx, dependentRV); err != nil {
-				return nil, err
-			}
-			emitted = append(emitted, WatchEvent{
-				ResourceVersion: dependentRV,
-				Type:            watch.Modified,
-				Kind:            dependent.kind,
-				Namespace:       dependent.namespace,
-				Name:            dependent.name,
-				Object:          cloneObject(updatedDependent),
-				PreviousObject:  cloneObject(dependentObject),
-			})
+			emitted = append(emitted, event)
 			continue
 		}
 
@@ -909,326 +821,28 @@ func (s *Store) deleteObjectImmediateInTx(
 		}
 		emitted = append(emitted, cascadeEvents...)
 	}
-
 	return emitted, nil
 }
 
-// WatchStream streams initial and live watch events from Store.
-// Callers must call Close when finished.
-type WatchStream struct {
-	store         *Store
-	subscriber    *watchSubscriber
-	options       WatchOptions
-	initialEvents []WatchEvent
-	lastSentRV    int64
-}
-
-// InitialEvents returns the snapshot or replayed events computed when the watch started.
-func (w *WatchStream) InitialEvents() []WatchEvent {
-	return w.initialEvents
-}
-
-// Next blocks until the next matching live event arrives, ctx is canceled, or the stream terminates.
-// When the stream ends cleanly (ctx canceled or store closed), Next returns (WatchEvent{}, false, nil).
-func (w *WatchStream) Next(ctx context.Context) (WatchEvent, bool, error) {
-	for {
-		select {
-		case <-ctx.Done():
-			return WatchEvent{}, false, nil
-		case <-w.subscriber.done:
-			if w.subscriber.overflow.Load() {
-				return WatchEvent{}, false, apierrors.NewResourceExpired("watch event buffer overflowed; re-list required")
-			}
-			return WatchEvent{}, false, nil
-		case rawEvent := <-w.subscriber.events:
-			if rawEvent.ResourceVersion <= w.lastSentRV {
-				continue
-			}
-			filteredEvent, ok := filterWatchEvent(rawEvent, w.options)
-			w.lastSentRV = rawEvent.ResourceVersion
-			if !ok {
-				continue
-			}
-			return filteredEvent, true, nil
+func (s *Store) orphanDependentInTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	dependentKind string,
+	dependentObject client.Object,
+	dependentData []byte,
+	ownerKind string,
+	ownerUID types.UID,
+) (WatchEvent, error) {
+	updatedDependent := cloneObject(dependentObject)
+	filteredOwners := make([]metav1.OwnerReference, 0, len(updatedDependent.GetOwnerReferences()))
+	for _, reference := range updatedDependent.GetOwnerReferences() {
+		if reference.Kind == ownerKind && reference.UID == ownerUID {
+			continue
 		}
+		filteredOwners = append(filteredOwners, reference)
 	}
-}
-
-// Close unsubscribes the watch stream from the store.
-func (w *WatchStream) Close() {
-	if w.store != nil && w.subscriber != nil {
-		w.store.unsubscribe(w.subscriber)
-	}
-}
-
-// StartWatch validates options, registers a live subscriber before reading SQLite,
-// and loads any initial snapshot or replayed events.
-func (s *Store) StartWatch(ctx context.Context, options WatchOptions) (*WatchStream, error) {
-	if err := validateKind(options.Kind); err != nil {
-		return nil, err
-	}
-
-	// Subscribe BEFORE reading SQLite so no committed event after our snapshot/replay can be missed.
-	subscriber := s.subscribe()
-
-	initialEvents, lastSentRV, err := s.loadInitialWatchEvents(ctx, options)
-	if err != nil {
-		s.unsubscribe(subscriber)
-		return nil, err
-	}
-
-	return &WatchStream{
-		store:         s,
-		subscriber:    subscriber,
-		options:       options,
-		initialEvents: initialEvents,
-		lastSentRV:    lastSentRV,
-	}, nil
-}
-
-func (s *Store) loadInitialWatchEvents(ctx context.Context, options WatchOptions) ([]WatchEvent, int64, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, 0, fmt.Errorf("beginning watch initialization transaction: %w", err)
-	}
-	defer rollbackTx(tx)
-
-	currentRV, err := readMetaInt64(ctx, tx, metaKeyResourceVersion)
-	if err != nil {
-		return nil, 0, err
-	}
-	compactedRV, err := readMetaInt64(ctx, tx, metaKeyCompactedVersion)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	// WatchList protocol (sendInitialEvents=true) or resourceVersion="0":
-	// emit synthetic ADDED events for all matching objects at currentRV, plus a BOOKMARK when requested.
-	if options.SendInitialEvents || options.ResourceVersion == "0" {
-		items, _, err := queryMatchingObjects(ctx, tx, options.Kind, ListOptions{
-			Namespace:     options.Namespace,
-			LabelSelector: options.LabelSelector,
-			FieldSelector: options.FieldSelector,
-		}, nil)
-		if err != nil {
-			return nil, 0, err
-		}
-		events := make([]WatchEvent, 0, len(items)+1)
-		for _, item := range items {
-			events = append(events, WatchEvent{
-				ResourceVersion: currentRV,
-				Type:            watch.Added,
-				Kind:            options.Kind,
-				Namespace:       item.GetNamespace(),
-				Name:            item.GetName(),
-				Object:          item,
-			})
-		}
-		if options.SendInitialEvents {
-			bookmark := newBookmarkObject(options.Kind, strconv.FormatInt(currentRV, 10), true)
-			events = append(events, WatchEvent{
-				ResourceVersion: currentRV,
-				Type:            watch.Bookmark,
-				Kind:            options.Kind,
-				Object:          bookmark,
-			})
-		}
-		return events, currentRV, nil
-	}
-
-	// Empty resourceVersion without sendInitialEvents starts watching live events from now.
-	if options.ResourceVersion == "" {
-		return nil, currentRV, nil
-	}
-
-	sinceRV, err := strconv.ParseInt(options.ResourceVersion, 10, 64)
-	if err != nil || sinceRV < 0 {
-		return nil, 0, apierrors.NewBadRequest(fmt.Sprintf("invalid resourceVersion %q", options.ResourceVersion))
-	}
-
-	if compactedRV > 0 && sinceRV < compactedRV {
-		return nil, 0, apierrors.NewResourceExpired(fmt.Sprintf("too old resource version: %d (%d)", sinceRV, compactedRV))
-	}
-
-	query := `SELECT rv, event_type, namespace, name, data, prev_data FROM watch_events WHERE kind = ? AND rv > ?`
-	args := []any{options.Kind, sinceRV}
-	if options.Namespace != "" {
-		query += ` AND namespace = ?`
-		args = append(args, options.Namespace)
-	}
-	query += ` ORDER BY rv ASC`
-
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, 0, fmt.Errorf("querying watch events since %d: %w", sinceRV, err)
-	}
-	defer closeRows(rows)
-
-	lastRV := sinceRV
-	var events []WatchEvent
-	for rows.Next() {
-		var (
-			eventRV      int64
-			eventTypeRaw string
-			namespace    string
-			name         string
-			data         []byte
-			prevData     []byte
-		)
-		if err := rows.Scan(&eventRV, &eventTypeRaw, &namespace, &name, &data, &prevData); err != nil {
-			return nil, 0, fmt.Errorf("scanning watch event row: %w", err)
-		}
-		object, err := unmarshalObjectProto(options.Kind, data)
-		if err != nil {
-			return nil, 0, err
-		}
-		var previousObject client.Object
-		if len(prevData) > 0 {
-			previousObject, err = unmarshalObjectProto(options.Kind, prevData)
-			if err != nil {
-				return nil, 0, err
-			}
-		}
-		rawEvent := WatchEvent{
-			ResourceVersion: eventRV,
-			Type:            watch.EventType(eventTypeRaw),
-			Kind:            options.Kind,
-			Namespace:       namespace,
-			Name:            name,
-			Object:          object,
-			PreviousObject:  previousObject,
-		}
-		lastRV = eventRV
-		if filtered, ok := filterWatchEvent(rawEvent, options); ok {
-			events = append(events, filtered)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, fmt.Errorf("iterating watch event rows: %w", err)
-	}
-	if currentRV > lastRV {
-		lastRV = currentRV
-	}
-	return events, lastRV, nil
-}
-
-func filterWatchEvent(event WatchEvent, options WatchOptions) (WatchEvent, bool) {
-	if event.Kind != options.Kind {
-		return WatchEvent{}, false
-	}
-	if options.Namespace != "" && event.Namespace != options.Namespace {
-		return WatchEvent{}, false
-	}
-	if event.Type == watch.Bookmark {
-		return event, options.AllowWatchBookmarks
-	}
-
-	currentMatches := matchesSelectors(event.Object, options.LabelSelector, options.FieldSelector)
-	if event.Type == watch.Modified && event.PreviousObject != nil {
-		previousMatches := matchesSelectors(event.PreviousObject, options.LabelSelector, options.FieldSelector)
-		switch {
-		case previousMatches && currentMatches:
-			return event, true
-		case !previousMatches && currentMatches:
-			event.Type = watch.Added
-			event.PreviousObject = nil
-			return event, true
-		case previousMatches && !currentMatches:
-			event.Type = watch.Deleted
-			event.Object = event.PreviousObject
-			event.PreviousObject = nil
-			return event, true
-		default:
-			return WatchEvent{}, false
-		}
-	}
-
-	if !currentMatches {
-		return WatchEvent{}, false
-	}
-	return event, true
-}
-
-func newBookmarkObject(kind, resourceVersion string, initialEventsEnd bool) client.Object {
-	meta := metav1.ObjectMeta{
-		ResourceVersion: resourceVersion,
-	}
-	if initialEventsEnd {
-		meta.Annotations = map[string]string{
-			metav1.InitialEventsAnnotationKey: "true",
-		}
-	}
-	switch kind {
-	case KindSession:
-		return &apiv1alpha1.Session{
-			TypeMeta:   metav1.TypeMeta{APIVersion: APIVersion, Kind: KindSession},
-			ObjectMeta: meta,
-		}
-	default:
-		return &apiv1alpha1.SessionMessage{
-			TypeMeta:   metav1.TypeMeta{APIVersion: APIVersion, Kind: KindSessionMessage},
-			ObjectMeta: meta,
-		}
-	}
-}
-
-func (s *Store) maybeCompactWatchEvents(ctx context.Context, tx *sql.Tx, currentRV int64) error {
-	if s.maxWatchEvents <= 0 {
-		return nil
-	}
-	s.writeCount++
-	if s.writeCount%watchCompactionInterval != 0 && currentRV <= s.maxWatchEvents*2 {
-		return nil
-	}
-	cutoffRV := currentRV - s.maxWatchEvents
-	if cutoffRV <= 0 {
-		return nil
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM watch_events WHERE rv <= ?`, cutoffRV); err != nil {
-		return fmt.Errorf("compacting watch events up to %d: %w", cutoffRV, err)
-	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE meta SET value = ? WHERE key = ? AND value < ?`,
-		cutoffRV, metaKeyCompactedVersion, cutoffRV,
-	); err != nil {
-		return fmt.Errorf("updating compacted resource version: %w", err)
-	}
-	return nil
-}
-
-// CompactWatchEventsNow forces immediate watch-event compaction up to currentRV - maxWatchEvents.
-// Useful for maintenance and deterministic tests of 410 Gone (ResourceExpired) behavior.
-func (s *Store) CompactWatchEventsNow(ctx context.Context) error {
-	if s.maxWatchEvents <= 0 {
-		return nil
-	}
-	s.writeMutex.Lock()
-	defer s.writeMutex.Unlock()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("beginning compaction transaction: %w", err)
-	}
-	defer rollbackTx(tx)
-
-	currentRV, err := readMetaInt64(ctx, tx, metaKeyResourceVersion)
-	if err != nil {
-		return err
-	}
-	cutoffRV := currentRV - s.maxWatchEvents
-	if cutoffRV <= 0 {
-		return nil
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM watch_events WHERE rv <= ?`, cutoffRV); err != nil {
-		return fmt.Errorf("compacting watch events up to %d: %w", cutoffRV, err)
-	}
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE meta SET value = ? WHERE key = ? AND value < ?`,
-		cutoffRV, metaKeyCompactedVersion, cutoffRV,
-	); err != nil {
-		return fmt.Errorf("updating compacted resource version: %w", err)
-	}
-	return tx.Commit()
+	updatedDependent.SetOwnerReferences(filteredOwners)
+	return s.persistUpdatedObjectInTx(ctx, tx, dependentKind, dependentObject, dependentData, updatedDependent)
 }
 
 type dependentKey struct {
@@ -1271,6 +885,19 @@ func queryMatchingObjects(
 	options ListOptions,
 	cursor *listCursor,
 ) ([]client.Object, string, error) {
+	query, args, empty := buildListQuery(kind, options, cursor)
+	if empty {
+		return make([]client.Object, 0), "", nil
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, "", fmt.Errorf("listing %s: %w", kind, err)
+	}
+	defer closeRows(rows)
+	return scanMatchingObjects(rows, kind, options)
+}
+
+func buildListQuery(kind string, options ListOptions, cursor *listCursor) (string, []any, bool) {
 	labelKey, labelValue, hasIndexLabel := firstEqualityLabelRequirement(options.LabelSelector)
 	exactName, hasExactName := exactFieldRequirement(options.FieldSelector, "metadata.name")
 	exactNamespace, hasExactNamespace := exactFieldRequirement(options.FieldSelector, "metadata.namespace")
@@ -1278,7 +905,7 @@ func queryMatchingObjects(
 	namespaceFilter := options.Namespace
 	if hasExactNamespace {
 		if namespaceFilter != "" && namespaceFilter != exactNamespace {
-			return nil, "", nil
+			return "", nil, true
 		}
 		namespaceFilter = exactNamespace
 	}
@@ -1306,13 +933,10 @@ func queryMatchingObjects(
 		args = append(args, cursor.AfterNamespace, cursor.AfterNamespace, cursor.AfterName)
 	}
 	queryBuilder.WriteString(` ORDER BY o.namespace ASC, o.name ASC`)
+	return queryBuilder.String(), args, false
+}
 
-	rows, err := tx.QueryContext(ctx, queryBuilder.String(), args...)
-	if err != nil {
-		return nil, "", fmt.Errorf("listing %s: %w", kind, err)
-	}
-	defer closeRows(rows)
-
+func scanMatchingObjects(rows *sql.Rows, kind string, options ListOptions) ([]client.Object, string, error) {
 	items := make([]client.Object, 0)
 	var nextContinue string
 	for rows.Next() {
@@ -1487,23 +1111,6 @@ func replaceObjectIndexes(ctx context.Context, tx *sql.Tx, kind string, object c
 	return nil
 }
 
-func insertWatchEventRow(
-	ctx context.Context,
-	tx *sql.Tx,
-	resourceVersion int64,
-	eventType watch.EventType,
-	kind, namespace, name string,
-	data, previousData []byte,
-) error {
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO watch_events (rv, event_type, kind, namespace, name, data, prev_data) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		resourceVersion, string(eventType), kind, namespace, name, data, previousData,
-	); err != nil {
-		return fmt.Errorf("inserting watch event %d for %s %s/%s: %w", resourceVersion, kind, namespace, name, err)
-	}
-	return nil
-}
-
 func applyObjectPatch(
 	kind, namespace, name string,
 	existing client.Object,
@@ -1559,12 +1166,12 @@ func applyObjectPatch(
 	return patchedObject, nil
 }
 
-func checkResourceVersionConflict(kind, name, existingRV, incomingRV string) error {
-	if incomingRV != "" && incomingRV != existingRV {
+func checkResourceVersionConflict(kind, name, existingResourceVersion, incomingResourceVersion string) error {
+	if incomingResourceVersion != "" && incomingResourceVersion != existingResourceVersion {
 		return apierrors.NewConflict(
 			groupResourceForKind(kind),
 			name,
-			fmt.Errorf("the object has been modified; please apply your changes to the latest version and try again (got resourceVersion %q, current %q)", incomingRV, existingRV),
+			fmt.Errorf("the object has been modified; please apply your changes to the latest version and try again (got resourceVersion %q, current %q)", incomingResourceVersion, existingResourceVersion),
 		)
 	}
 	return nil
@@ -1626,40 +1233,40 @@ func clearStatus(object client.Object) {
 }
 
 func copyStatus(destination, source client.Object) {
-	switch dst := destination.(type) {
+	switch destinationTyped := destination.(type) {
 	case *apiv1alpha1.Session:
-		if src, ok := source.(*apiv1alpha1.Session); ok {
-			dst.Status = *src.Status.DeepCopy()
+		if sourceTyped, ok := source.(*apiv1alpha1.Session); ok {
+			destinationTyped.Status = *sourceTyped.Status.DeepCopy()
 		}
 	case *apiv1alpha1.SessionMessage:
-		if src, ok := source.(*apiv1alpha1.SessionMessage); ok {
-			dst.Status = *src.Status.DeepCopy()
+		if sourceTyped, ok := source.(*apiv1alpha1.SessionMessage); ok {
+			destinationTyped.Status = *sourceTyped.Status.DeepCopy()
 		}
 	}
 }
 
 func copySpec(destination, source client.Object) {
-	switch dst := destination.(type) {
+	switch destinationTyped := destination.(type) {
 	case *apiv1alpha1.Session:
-		if src, ok := source.(*apiv1alpha1.Session); ok {
-			dst.Spec = *src.Spec.DeepCopy()
+		if sourceTyped, ok := source.(*apiv1alpha1.Session); ok {
+			destinationTyped.Spec = *sourceTyped.Spec.DeepCopy()
 		}
 	case *apiv1alpha1.SessionMessage:
-		if src, ok := source.(*apiv1alpha1.SessionMessage); ok {
-			dst.Spec = *src.Spec.DeepCopy()
+		if sourceTyped, ok := source.(*apiv1alpha1.SessionMessage); ok {
+			destinationTyped.Spec = *sourceTyped.Spec.DeepCopy()
 		}
 	}
 }
 
 func specChanged(existing, updated client.Object) bool {
-	switch a := existing.(type) {
+	switch existingTyped := existing.(type) {
 	case *apiv1alpha1.Session:
-		if b, ok := updated.(*apiv1alpha1.Session); ok {
-			return !reflect.DeepEqual(a.Spec, b.Spec)
+		if updatedTyped, ok := updated.(*apiv1alpha1.Session); ok {
+			return !reflect.DeepEqual(existingTyped.Spec, updatedTyped.Spec)
 		}
 	case *apiv1alpha1.SessionMessage:
-		if b, ok := updated.(*apiv1alpha1.SessionMessage); ok {
-			return !reflect.DeepEqual(a.Spec, b.Spec)
+		if updatedTyped, ok := updated.(*apiv1alpha1.SessionMessage); ok {
+			return !reflect.DeepEqual(existingTyped.Spec, updatedTyped.Spec)
 		}
 	}
 	return false

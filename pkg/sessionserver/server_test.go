@@ -69,6 +69,7 @@ func startTestServer(t *testing.T, options sessionserver.StoreOptions) (*session
 	scheme := newTestScheme(t)
 	restConfig := &rest.Config{
 		Host: httpServer.URL,
+		QPS:  -1,
 	}
 	kubeClient, err := client.NewWithWatch(restConfig, client.Options{Scheme: scheme})
 	if err != nil {
@@ -82,6 +83,7 @@ func TestProtoConversionRoundTrip(t *testing.T) {
 	later := metav1.NewTime(now.Add(5 * time.Minute))
 	micro := metav1.NewMicroTime(time.Date(2026, 12, 12, 10, 21, 30, 123456000, time.UTC))
 	controllerTrue := true
+	controllerFalse := false
 	blockOwnerDeletionTrue := true
 
 	session := &apiv1alpha1.Session{
@@ -98,14 +100,24 @@ func TestProtoConversionRoundTrip(t *testing.T) {
 			CreationTimestamp: now,
 			Labels:            map[string]string{apiv1alpha1.LabelSessionRun: "run-1"},
 			Annotations:       map[string]string{"example.com/key": "val"},
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion:         sessionserver.APIVersion,
-				Kind:               "Run",
-				Name:               "run-1",
-				UID:                types.UID("uid-run-1"),
-				Controller:         &controllerTrue,
-				BlockOwnerDeletion: &blockOwnerDeletionTrue,
-			}},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion:         sessionserver.APIVersion,
+					Kind:               "Run",
+					Name:               "run-1",
+					UID:                types.UID("uid-run-1"),
+					Controller:         &controllerTrue,
+					BlockOwnerDeletion: &blockOwnerDeletionTrue,
+				},
+				{
+					APIVersion:         sessionserver.APIVersion,
+					Kind:               "Run",
+					Name:               "run-secondary",
+					UID:                types.UID("uid-run-2"),
+					Controller:         &controllerFalse,
+					BlockOwnerDeletion: nil,
+				},
+			},
 			Finalizers: []string{"evalrunner.gke-labs.dev/test"},
 		},
 		Spec: apiv1alpha1.SessionSpec{
@@ -208,6 +220,29 @@ func TestProtoConversionRoundTrip(t *testing.T) {
 	gotMessage := sessionserver.SessionMessageFromProto(sessionserver.SessionMessageToProto(message))
 	if !reflect.DeepEqual(gotMessage, message) {
 		t.Fatalf("SessionMessage proto round-trip mismatch:\ngot:  %#v\nwant: %#v", gotMessage, message)
+	}
+
+	// Verify proto3 zero values (such as Sequence: 0 on the initial user message) round-trip cleanly.
+	zeroSequenceMessage := &apiv1alpha1.SessionMessage{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: sessionserver.APIVersion,
+			Kind:       sessionserver.KindSessionMessage,
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "session-1-0000",
+			Namespace: "eval-runner",
+		},
+		Spec: apiv1alpha1.SessionMessageSpec{
+			SessionName: "session-1",
+			Sequence:    0,
+			Turn:        0,
+			Role:        apiv1alpha1.SessionMessageRoleUser,
+			Text:        "initial prompt",
+		},
+	}
+	gotZeroSequence := sessionserver.SessionMessageFromProto(sessionserver.SessionMessageToProto(zeroSequenceMessage))
+	if !reflect.DeepEqual(gotZeroSequence, zeroSequenceMessage) {
+		t.Fatalf("zero-sequence SessionMessage round-trip mismatch:\ngot:  %#v\nwant: %#v", gotZeroSequence, zeroSequenceMessage)
 	}
 }
 
@@ -621,9 +656,14 @@ func TestOwnerReferencesCascadeDeleteAndFinalizers(t *testing.T) {
 		t.Fatalf("expected DeletionTimestamp to be set on finalizerSession")
 	}
 
+	beforeFinalizerRemovalResourceVersion := mustParseInt64(t, pendingDelete.ResourceVersion)
 	pendingDelete.Finalizers = nil
 	if err := kubeClient.Update(ctx, &pendingDelete); err != nil {
 		t.Fatalf("removing finalizer failed: %v", err)
+	}
+	afterFinalizerRemovalResourceVersion := mustParseInt64(t, pendingDelete.ResourceVersion)
+	if afterFinalizerRemovalResourceVersion <= beforeFinalizerRemovalResourceVersion {
+		t.Fatalf("finalizer-removal Update returned stale ResourceVersion %d <= %d", afterFinalizerRemovalResourceVersion, beforeFinalizerRemovalResourceVersion)
 	}
 	if err := kubeClient.Get(ctx, client.ObjectKeyFromObject(finalizerSession), &pendingDelete); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected finalizerSession to be deleted after finalizer removal, err=%v", err)
@@ -640,30 +680,41 @@ func TestControllerRuntimeWatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
-	store, _, kubeClient, _, _ := startTestServer(t, sessionserver.StoreOptions{
+	_, _, kubeClient, _, _ := startTestServer(t, sessionserver.StoreOptions{
 		MaxWatchEvents: 3,
 	})
 
-	// Initial list to establish starting ResourceVersion.
+	// Initial empty list must return a non-zero ResourceVersion ("1") so watching from it
+	// exercises SQL replay rather than colliding with Kubernetes's "0" watch sentinel.
 	var initialList apiv1alpha1.SessionList
 	if err := kubeClient.List(ctx, &initialList, client.InNamespace("eval-runner")); err != nil {
 		t.Fatalf("initial List failed: %v", err)
 	}
+	if initialList.ResourceVersion != "1" {
+		t.Fatalf("empty initial List ResourceVersion = %q, want \"1\"", initialList.ResourceVersion)
+	}
 
-	// Create one Session BEFORE starting the watch to verify replay from ResourceVersion.
-	firstSession := &apiv1alpha1.Session{
+	// Perform Create + Status().Update + Delete BEFORE starting the watch to verify full SQL replay.
+	replayedSession := &apiv1alpha1.Session{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "sess-watch-1",
+			Name:      "sess-watch-replay",
 			Namespace: "eval-runner",
 			Labels:    map[string]string{apiv1alpha1.LabelSessionRun: "run-watch"},
 		},
 		Spec: apiv1alpha1.SessionSpec{RunName: "run-watch"},
 	}
-	if err := kubeClient.Create(ctx, firstSession); err != nil {
-		t.Fatalf("Create firstSession failed: %v", err)
+	if err := kubeClient.Create(ctx, replayedSession); err != nil {
+		t.Fatalf("Create replayedSession failed: %v", err)
+	}
+	replayedSession.Status.Phase = apiv1alpha1.SessionPhaseRunning
+	if err := kubeClient.Status().Update(ctx, replayedSession); err != nil {
+		t.Fatalf("Status().Update replayedSession failed: %v", err)
+	}
+	if err := kubeClient.Delete(ctx, replayedSession); err != nil {
+		t.Fatalf("Delete replayedSession failed: %v", err)
 	}
 
-	// Start watch from initialList.ResourceVersion with labelSelector.
+	// Start watch from initialList.ResourceVersion ("1") with labelSelector.
 	watcher, err := kubeClient.Watch(ctx, &apiv1alpha1.SessionList{},
 		client.InNamespace("eval-runner"),
 		client.MatchingLabels{apiv1alpha1.LabelSessionRun: "run-watch"},
@@ -688,30 +739,48 @@ func TestControllerRuntimeWatch(t *testing.T) {
 		}
 	}
 
-	// 1. Replayed ADDED event for firstSession.
+	// 1. Replayed ADDED, MODIFIED, and DELETED events from SQLite watch_events.
 	event := nextEvent()
-	if event.Type != watch.Added {
-		t.Fatalf("event 1 type = %q, want ADDED", event.Type)
-	}
-	if event.Object.(*apiv1alpha1.Session).Name != "sess-watch-1" {
-		t.Fatalf("event 1 object name = %q, want sess-watch-1", event.Object.(*apiv1alpha1.Session).Name)
-	}
-
-	// 2. Live MODIFIED event via /status update.
-	firstSession.Status.Phase = apiv1alpha1.SessionPhaseRunning
-	if err := kubeClient.Status().Update(ctx, firstSession); err != nil {
-		t.Fatalf("Status().Update failed: %v", err)
+	if event.Type != watch.Added || event.Object.(*apiv1alpha1.Session).Name != "sess-watch-replay" {
+		t.Fatalf("replayed event 1 = (%q, %v), want (ADDED, sess-watch-replay)", event.Type, event.Object)
 	}
 	event = nextEvent()
-	if event.Type != watch.Modified {
-		t.Fatalf("event 2 type = %q, want MODIFIED", event.Type)
+	if event.Type != watch.Modified || event.Object.(*apiv1alpha1.Session).Status.Phase != apiv1alpha1.SessionPhaseRunning {
+		t.Fatalf("replayed event 2 = (%q, %v), want (MODIFIED, Running)", event.Type, event.Object)
 	}
-	if event.Object.(*apiv1alpha1.Session).Status.Phase != apiv1alpha1.SessionPhaseRunning {
-		t.Fatalf("event 2 phase = %q, want Running", event.Object.(*apiv1alpha1.Session).Status.Phase)
+	event = nextEvent()
+	if event.Type != watch.Deleted || event.Object.(*apiv1alpha1.Session).Name != "sess-watch-replay" {
+		t.Fatalf("replayed event 3 = (%q, %v), want (DELETED, sess-watch-replay)", event.Type, event.Object)
 	}
 
-	// 3. Object in a different label set is ignored until its label is updated to match (triggers ADDED),
-	//    then removed from label set (triggers DELETED).
+	// 2. Live ADDED, MODIFIED, and DELETED events.
+	liveSession := &apiv1alpha1.Session{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sess-watch-live",
+			Namespace: "eval-runner",
+			Labels:    map[string]string{apiv1alpha1.LabelSessionRun: "run-watch"},
+		},
+		Spec: apiv1alpha1.SessionSpec{RunName: "run-watch"},
+	}
+	if err := kubeClient.Create(ctx, liveSession); err != nil {
+		t.Fatalf("Create liveSession failed: %v", err)
+	}
+	event = nextEvent()
+	if event.Type != watch.Added || event.Object.(*apiv1alpha1.Session).Name != "sess-watch-live" {
+		t.Fatalf("live ADDED event = (%q, %v), want (ADDED, sess-watch-live)", event.Type, event.Object)
+	}
+
+	liveSession.Status.Phase = apiv1alpha1.SessionPhaseRunning
+	if err := kubeClient.Status().Update(ctx, liveSession); err != nil {
+		t.Fatalf("Status().Update liveSession failed: %v", err)
+	}
+	event = nextEvent()
+	if event.Type != watch.Modified || event.Object.(*apiv1alpha1.Session).Status.Phase != apiv1alpha1.SessionPhaseRunning {
+		t.Fatalf("live MODIFIED event = (%q, %v), want (MODIFIED, Running)", event.Type, event.Object)
+	}
+
+	// 3. Label selector transition: entering emits ADDED, exiting emits synthetic DELETED
+	//    with the newly allocated ResourceVersion (never rewinding to the stale RV).
 	otherSession := &apiv1alpha1.Session{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "sess-watch-other",
@@ -730,9 +799,11 @@ func TestControllerRuntimeWatch(t *testing.T) {
 		t.Fatalf("Patch adding matching label failed: %v", err)
 	}
 	event = nextEvent()
-	if event.Type != watch.Added || event.Object.(*apiv1alpha1.Session).Name != "sess-watch-other" {
+	addedSession := event.Object.(*apiv1alpha1.Session)
+	if event.Type != watch.Added || addedSession.Name != "sess-watch-other" {
 		t.Fatalf("label-enter event = (%q, %v), want (ADDED, sess-watch-other)", event.Type, event.Object)
 	}
+	addedResourceVersion := mustParseInt64(t, addedSession.ResourceVersion)
 
 	patchBase = otherSession.DeepCopy()
 	otherSession.Labels[apiv1alpha1.LabelSessionRun] = "run-other"
@@ -740,33 +811,47 @@ func TestControllerRuntimeWatch(t *testing.T) {
 		t.Fatalf("Patch removing matching label failed: %v", err)
 	}
 	event = nextEvent()
-	if event.Type != watch.Deleted || event.Object.(*apiv1alpha1.Session).Name != "sess-watch-other" {
+	deletedSession := event.Object.(*apiv1alpha1.Session)
+	if event.Type != watch.Deleted || deletedSession.Name != "sess-watch-other" {
 		t.Fatalf("label-exit event = (%q, %v), want (DELETED, sess-watch-other)", event.Type, event.Object)
 	}
+	deletedResourceVersion := mustParseInt64(t, deletedSession.ResourceVersion)
+	if deletedResourceVersion <= addedResourceVersion {
+		t.Fatalf("label-exit synthetic DELETED emitted stale ResourceVersion %d <= %d", deletedResourceVersion, addedResourceVersion)
+	}
 
-	// 4. Live DELETED event.
-	if err := kubeClient.Delete(ctx, firstSession); err != nil {
-		t.Fatalf("Delete firstSession failed: %v", err)
+	if err := kubeClient.Delete(ctx, liveSession); err != nil {
+		t.Fatalf("Delete liveSession failed: %v", err)
 	}
 	event = nextEvent()
-	if event.Type != watch.Deleted || event.Object.(*apiv1alpha1.Session).Name != "sess-watch-1" {
-		t.Fatalf("delete event = (%q, %v), want (DELETED, sess-watch-1)", event.Type, event.Object)
+	if event.Type != watch.Deleted || event.Object.(*apiv1alpha1.Session).Name != "sess-watch-live" {
+		t.Fatalf("delete event = (%q, %v), want (DELETED, sess-watch-live)", event.Type, event.Object)
 	}
 
-	// 5. Compaction causes stale ResourceVersion watch to return 410 Gone (ResourceExpired).
-	if err := store.CompactWatchEventsNow(ctx); err != nil {
-		t.Fatalf("CompactWatchEventsNow failed: %v", err)
-	}
+	// 4. Automatic compaction (after >3 writes with MaxWatchEvents=3) expires RV "1" with 410 Gone.
 	expiredWatcher, err := kubeClient.Watch(ctx, &apiv1alpha1.SessionList{},
 		client.InNamespace("eval-runner"),
 		&client.ListOptions{Raw: &metav1.ListOptions{ResourceVersion: "1"}},
 	)
 	if err == nil {
 		expiredWatcher.Stop()
-		t.Fatalf("expected ResourceExpired error watching compacted RV 1, got nil")
+		t.Fatalf("expected ResourceExpired error watching compacted ResourceVersion 1, got nil")
 	}
 	if !apierrors.IsResourceExpired(err) {
-		t.Fatalf("expected apierrors.IsResourceExpired, got %v", err)
+		t.Fatalf("expected apierrors.IsResourceExpired for compacted ResourceVersion, got %v", err)
+	}
+
+	// 5. Watching a future ResourceVersion newer than currentResourceVersion returns 410 Gone.
+	futureWatcher, err := kubeClient.Watch(ctx, &apiv1alpha1.SessionList{},
+		client.InNamespace("eval-runner"),
+		&client.ListOptions{Raw: &metav1.ListOptions{ResourceVersion: "999999"}},
+	)
+	if err == nil {
+		futureWatcher.Stop()
+		t.Fatalf("expected ResourceExpired error watching future ResourceVersion, got nil")
+	}
+	if !apierrors.IsResourceExpired(err) {
+		t.Fatalf("expected apierrors.IsResourceExpired for future ResourceVersion, got %v", err)
 	}
 }
 
@@ -886,10 +971,10 @@ func TestControllerRuntimeInformerCache(t *testing.T) {
 
 func TestSQLitePersistenceAcrossRestart(t *testing.T) {
 	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "persistent", "sessions.db")
+	databasePath := filepath.Join(t.TempDir(), "persistent", "sessions.db")
 
 	// Start first server instance and write data.
-	store1, err := sessionserver.OpenStore(sessionserver.StoreOptions{Path: dbPath})
+	store1, err := sessionserver.OpenStore(sessionserver.StoreOptions{Path: databasePath})
 	if err != nil {
 		t.Fatalf("OpenStore 1 failed: %v", err)
 	}
@@ -920,10 +1005,7 @@ func TestSQLitePersistenceAcrossRestart(t *testing.T) {
 		t.Fatalf("Status().Update failed: %v", err)
 	}
 	uidBeforeRestart := session.UID
-	rvBeforeRestart, err := strconv.ParseInt(session.ResourceVersion, 10, 64)
-	if err != nil {
-		t.Fatalf("invalid RV %q: %v", session.ResourceVersion, err)
-	}
+	resourceVersionBeforeRestart := mustParseInt64(t, session.ResourceVersion)
 
 	server1.Close()
 	if err := store1.Close(); err != nil {
@@ -931,7 +1013,7 @@ func TestSQLitePersistenceAcrossRestart(t *testing.T) {
 	}
 
 	// Reopen SQLite file in a brand-new server instance.
-	_, _, client2, _, _ := startTestServer(t, sessionserver.StoreOptions{Path: dbPath})
+	_, _, client2, _, _ := startTestServer(t, sessionserver.StoreOptions{Path: databasePath})
 
 	var restored apiv1alpha1.Session
 	if err := client2.Get(ctx, types.NamespacedName{Namespace: "eval-runner", Name: "sess-persist"}, &restored); err != nil {
@@ -957,13 +1039,19 @@ func TestSQLitePersistenceAcrossRestart(t *testing.T) {
 	if err := client2.Status().Update(ctx, &restored); err != nil {
 		t.Fatalf("Status().Update after restart failed: %v", err)
 	}
-	rvAfterRestart, err := strconv.ParseInt(restored.ResourceVersion, 10, 64)
+	resourceVersionAfterRestart := mustParseInt64(t, restored.ResourceVersion)
+	if resourceVersionAfterRestart <= resourceVersionBeforeRestart {
+		t.Fatalf("expected ResourceVersion to increase monotonically across restart: got %d <= %d", resourceVersionAfterRestart, resourceVersionBeforeRestart)
+	}
+}
+
+func mustParseInt64(t *testing.T, raw string) int64 {
+	t.Helper()
+	value, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {
-		t.Fatalf("invalid RV after restart %q: %v", restored.ResourceVersion, err)
+		t.Fatalf("invalid int64 %q: %v", raw, err)
 	}
-	if rvAfterRestart <= rvBeforeRestart {
-		t.Fatalf("expected ResourceVersion to increase monotonically across restart: got %d <= %d", rvAfterRestart, rvBeforeRestart)
-	}
+	return value
 }
 
 func waitForCondition(t *testing.T, timeout time.Duration, description string, check func() bool) {
