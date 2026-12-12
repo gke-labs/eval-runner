@@ -1,39 +1,47 @@
     ,
     {
       "id": "terminal-bench/regex-log-agent",
+      "workdir": "/app",
+      "repoCheckout": "verify-only",
+      "verifyPaths": ["examples/terminal-bench"],
       "spec": "terminal-bench/regex-log",
       "image": "alexgshaw/regex-log:20251031",
-      "command": ["bash", "examples/terminal-bench/run-task.sh", "regex-log", "verify", "/app"],
+      "command": ["bash", "/workspace/repo/examples/terminal-bench/run-task.sh", "regex-log", "verify", "/app"],
       "timeoutSeconds": 1800,
       "resources": [{"type": "sandbox", "limits": {"cpu": "1", "memory": "2G"}}],
       "agent": {
-        "prepareCommand": ["bash", "examples/terminal-bench/run-task.sh", "regex-log", "prepare", "/app"],
+        "prepareCommand": ["bash", "/workspace/repo/examples/terminal-bench/run-task.sh", "regex-log", "prepare", "/app"],
         "instructionPath": "/workspace/repo/solve-instruction.md",
         "timeoutSeconds": 900
       }
     },
     {
       "id": "terminal-bench/regex-log-noop",
+      "repoCheckout": "verify-only",
+      "verifyPaths": ["examples/terminal-bench"],
       "spec": "terminal-bench/regex-log",
       "image": "alexgshaw/regex-log:20251031",
-      "command": ["bash", "examples/terminal-bench/run-task.sh", "regex-log", "verify", "/app"],
+      "command": ["bash", "/workspace/repo/examples/terminal-bench/run-task.sh", "regex-log", "verify", "/app"],
       "timeoutSeconds": 1800,
       "resources": [{"type": "sandbox", "limits": {"cpu": "1", "memory": "2G"}}],
       "agent": {
-        "prepareCommand": ["bash", "examples/terminal-bench/run-task.sh", "regex-log", "prepare", "/app"],
+        "prepareCommand": ["bash", "/workspace/repo/examples/terminal-bench/run-task.sh", "regex-log", "prepare", "/app"],
         "instructionPath": "/workspace/repo/noop-instruction.md",
         "timeoutSeconds": 900
       }
     },
     {
       "id": "terminal-bench/regex-log-slow-prepare",
+      "workdir": "/app",
+      "repoCheckout": "verify-only",
+      "verifyPaths": ["examples/terminal-bench"],
       "spec": "terminal-bench/regex-log",
       "image": "alexgshaw/regex-log:20251031",
-      "command": ["bash", "-c", "sleep 10 && bash examples/terminal-bench/run-task.sh regex-log verify /app"],
+      "command": ["bash", "-c", "sleep 10 && bash /workspace/repo/examples/terminal-bench/run-task.sh regex-log verify /app"],
       "timeoutSeconds": 1800,
       "resources": [{"type": "sandbox", "limits": {"cpu": "1", "memory": "2G"}}],
       "agent": {
-        "prepareCommand": ["bash", "-c", "sleep 10 && bash examples/terminal-bench/run-task.sh regex-log prepare /app"],
+        "prepareCommand": ["bash", "-c", "sleep 10 && bash /workspace/repo/examples/terminal-bench/run-task.sh regex-log prepare /app"],
         "instructionPath": "/workspace/repo/solve-instruction.md",
         "timeoutSeconds": 900
       }

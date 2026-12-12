@@ -115,6 +115,12 @@ func applyEvalSetDefaults(eval *v1alpha1.ManifestEval, evalSet v1alpha1.Manifest
 	if eval.Workdir == "" {
 		eval.Workdir = evalSet.Workdir
 	}
+	if eval.RepoCheckout == "" {
+		eval.RepoCheckout = evalSet.RepoCheckout
+	}
+	if len(eval.VerifyPaths) == 0 && len(evalSet.VerifyPaths) > 0 && eval.Agent != nil && eval.RepoCheckout == v1alpha1.RepoCheckoutVerifyOnly {
+		eval.VerifyPaths = slices.Clone(evalSet.VerifyPaths)
+	}
 	if eval.Cohort == "" {
 		eval.Cohort = evalSet.Cohort
 	}
@@ -230,6 +236,7 @@ func ValidateManifest(m *v1alpha1.Manifest) error {
 			return fmt.Errorf("eval %q specifies command without image: command requires a non-blank image or imageBuild", id)
 		}
 
+		hasSandbox := hasSandboxResource(eval.Resources)
 		for _, manifestResource := range eval.Resources {
 			if manifestResource.Type == v1alpha1.ResourceTypeSandbox && !hasImage && !hasImageBuild {
 				return fmt.Errorf("eval %q specifies sandbox resource without image: sandbox resource requires a non-blank image or imageBuild", id)
@@ -239,7 +246,15 @@ func ValidateManifest(m *v1alpha1.Manifest) error {
 			}
 		}
 
-		if err := validateWorkdir(fmt.Sprintf("eval %q", id), eval.Workdir); err != nil {
+		if err := validateRepoCheckoutMode(fmt.Sprintf("eval %q", id), eval.RepoCheckout, hasSandbox, eval.Agent != nil); err != nil {
+			return err
+		}
+
+		if err := validateVerifyPaths(fmt.Sprintf("eval %q", id), eval.VerifyPaths, eval.RepoCheckout, eval.Agent != nil); err != nil {
+			return err
+		}
+
+		if err := validateWorkdir(fmt.Sprintf("eval %q", id), eval.Workdir, hasSandbox, eval.RepoCheckout); err != nil {
 			return err
 		}
 
@@ -312,7 +327,15 @@ func validateManifestEvalSets(
 		}
 		evalSetImagesByName[evalSet.Name] = evalSetDeclaredImages
 
-		if err := validateWorkdir(subject, evalSet.Workdir); err != nil {
+		evalSetHasSandbox := hasSandboxResource(evalSet.Resources)
+		evalSetAllowSandboxFeatures := evalSetHasSandbox || (len(evalSet.Resources) == 0 && len(evalSet.Evals) > 0)
+		if err := validateRepoCheckoutMode(subject, evalSet.RepoCheckout, evalSetAllowSandboxFeatures, true); err != nil {
+			return nil, nil, err
+		}
+		if err := validateVerifyPaths(subject, evalSet.VerifyPaths, evalSet.RepoCheckout, true); err != nil {
+			return nil, nil, err
+		}
+		if err := validateWorkdir(subject, evalSet.Workdir, evalSetAllowSandboxFeatures, evalSet.RepoCheckout); err != nil {
 			return nil, nil, err
 		}
 		if err := validatePathPatterns(subject, evalSet.Paths); err != nil {
@@ -372,13 +395,100 @@ func validateManifestEvalSets(
 	return seenEvalSets, evalSetImagesByName, nil
 }
 
-func validateWorkdir(subject string, workdir string) error {
+func hasSandboxResource(resources []v1alpha1.ManifestResource) bool {
+	for _, manifestResource := range resources {
+		if manifestResource.Type == v1alpha1.ResourceTypeSandbox {
+			return true
+		}
+	}
+	return false
+}
+
+func validateRepoCheckoutMode(subject string, mode v1alpha1.ManifestRepoCheckoutMode, allowNonDefault bool, allowVerifyOnly bool) error {
+	switch mode {
+	case "", v1alpha1.RepoCheckoutAlways:
+		return nil
+	case v1alpha1.RepoCheckoutNone:
+		if !allowNonDefault {
+			return fmt.Errorf("%s has invalid repoCheckout %q: requires a sandbox resource", subject, mode)
+		}
+		return nil
+	case v1alpha1.RepoCheckoutVerifyOnly:
+		if !allowNonDefault {
+			return fmt.Errorf("%s has invalid repoCheckout %q: requires a sandbox resource", subject, mode)
+		}
+		if !allowVerifyOnly {
+			return fmt.Errorf("%s has invalid repoCheckout %q: requires an agent configuration", subject, mode)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%s has invalid repoCheckout %q: must be one of %q, %q, or %q", subject, mode, v1alpha1.RepoCheckoutAlways, v1alpha1.RepoCheckoutNone, v1alpha1.RepoCheckoutVerifyOnly)
+	}
+}
+
+func validateVerifyPaths(subject string, verifyPaths []string, repoCheckout v1alpha1.ManifestRepoCheckoutMode, allowVerifyPaths bool) error {
+	if len(verifyPaths) == 0 {
+		return nil
+	}
+	if !allowVerifyPaths {
+		return fmt.Errorf("%s specifies verifyPaths without agent: verifyPaths is only valid on agent evals", subject)
+	}
+	if repoCheckout != v1alpha1.RepoCheckoutVerifyOnly {
+		return fmt.Errorf("%s specifies verifyPaths with repoCheckout %q: verifyPaths is only valid when repoCheckout is %q", subject, repoCheckout, v1alpha1.RepoCheckoutVerifyOnly)
+	}
+	seen := make(map[string]struct{}, len(verifyPaths))
+	for _, rawPath := range verifyPaths {
+		if err := validateRelativeRepoPath(subject+" verifyPaths entry", rawPath, false); err != nil {
+			return err
+		}
+		cleanPath := path.Clean(rawPath)
+		if cleanPath == ".git" || strings.HasPrefix(cleanPath, ".git/") {
+			return fmt.Errorf("%s verifyPaths entry %q must not reference .git", subject, rawPath)
+		}
+		if _, duplicate := seen[cleanPath]; duplicate {
+			return fmt.Errorf("%s has duplicate verifyPaths entry %q", subject, rawPath)
+		}
+		seen[cleanPath] = struct{}{}
+	}
+	return nil
+}
+
+func validateWorkdir(subject string, workdir string, allowAbsolute bool, repoCheckout v1alpha1.ManifestRepoCheckoutMode) error {
 	if workdir == "" {
 		return nil
 	}
+	if strings.TrimSpace(workdir) != workdir {
+		return fmt.Errorf("%s has invalid workdir %q: must not have leading or trailing whitespace", subject, workdir)
+	}
+	for _, character := range workdir {
+		if character < 0x20 || character == 0x7f {
+			return fmt.Errorf("%s has invalid workdir %q: must not contain control characters", subject, workdir)
+		}
+	}
+	if strings.Contains(workdir, "\\") {
+		return fmt.Errorf("%s has invalid workdir %q: must use forward slashes", subject, workdir)
+	}
 	cleanWorkdir := filepath.Clean(workdir)
-	if filepath.IsAbs(workdir) || strings.HasPrefix(cleanWorkdir, "..") || cleanWorkdir == ".." || strings.Contains(workdir, "..") {
+	if strings.HasPrefix(cleanWorkdir, "..") || cleanWorkdir == ".." || strings.Contains(workdir, "..") {
+		if allowAbsolute {
+			return fmt.Errorf("%s has invalid workdir %q: must not contain '..'", subject, workdir)
+		}
 		return fmt.Errorf("%s has invalid workdir %q: must be relative and not contain '..'", subject, workdir)
+	}
+	if filepath.IsAbs(workdir) {
+		if !allowAbsolute {
+			return fmt.Errorf("%s has invalid workdir %q: must be relative and not contain '..'", subject, workdir)
+		}
+		if repoCheckout == v1alpha1.RepoCheckoutNone || repoCheckout == v1alpha1.RepoCheckoutVerifyOnly {
+			cleanedPosix := path.Clean(workdir)
+			if cleanedPosix == "/workspace/repo" || strings.HasPrefix(cleanedPosix, "/workspace/repo/") {
+				return fmt.Errorf("%s has invalid workdir %q: must not target /workspace/repo when repoCheckout is %q", subject, workdir, repoCheckout)
+			}
+		}
+		return nil
+	}
+	if repoCheckout == v1alpha1.RepoCheckoutNone || repoCheckout == v1alpha1.RepoCheckoutVerifyOnly {
+		return fmt.Errorf("%s has invalid workdir %q: must be an absolute path when repoCheckout is %q", subject, workdir, repoCheckout)
 	}
 	return nil
 }
@@ -477,6 +587,9 @@ func validateRelativeRepoPath(subject string, relativePath string, allowDot bool
 		}
 	}
 	cleanPath := path.Clean(relativePath)
+	if strings.HasPrefix(cleanPath, "-") {
+		return fmt.Errorf("%s %q must not start with '-'", subject, relativePath)
+	}
 	if cleanPath == ".." || strings.HasPrefix(cleanPath, "../") {
 		return fmt.Errorf("%s %q must not contain '..' path segments", subject, relativePath)
 	}

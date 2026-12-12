@@ -1106,3 +1106,48 @@ func TestEvalsList_DockerResourceForComposeTasks(t *testing.T) {
 		}
 	}
 }
+
+func TestEvalsList_RepoIsolationAndWorkdir(t *testing.T) {
+	repoRoot := t.TempDir()
+	writeTaskFixture(t, repoRoot, "isolated-task",
+		"[environment]\ndocker_image = \"example/isolated-task:latest\"\n",
+		"FROM example/isolated-task:latest\nWORKDIR /app\n",
+		map[string]string{
+			"tests/test.sh":     "#!/bin/bash\n",
+			"solution/solve.sh": "#!/bin/bash\n",
+		},
+	)
+	writeTaskFixture(t, repoRoot, "implicit-workdir",
+		"[environment]\ndocker_image = \"example/implicit-workdir:latest\"\n",
+		"FROM example/implicit-workdir:latest\n",
+		nil,
+	)
+
+	_, evalsByID := runEvalsList(t, repoRoot, ".")
+
+	isolated := evalsByID["terminal-bench/isolated-task"]
+	if isolated.Workdir != "/app" {
+		t.Errorf("isolated-task Workdir = %q, want /app", isolated.Workdir)
+	}
+	if isolated.RepoCheckout != v1alpha1.RepoCheckoutVerifyOnly {
+		t.Errorf("isolated-task RepoCheckout = %q, want %q", isolated.RepoCheckout, v1alpha1.RepoCheckoutVerifyOnly)
+	}
+	wantVerifyPaths := []string{"examples/terminal-bench", "isolated-task/tests"}
+	if len(isolated.VerifyPaths) != len(wantVerifyPaths) || isolated.VerifyPaths[0] != wantVerifyPaths[0] || isolated.VerifyPaths[1] != wantVerifyPaths[1] {
+		t.Errorf("isolated-task VerifyPaths = %v, want %v", isolated.VerifyPaths, wantVerifyPaths)
+	}
+	if len(isolated.Command) < 2 || isolated.Command[1] != "/workspace/repo/examples/terminal-bench/run-task.sh" {
+		t.Errorf("isolated-task Command = %v, want absolute /workspace/repo/examples/terminal-bench/run-task.sh", isolated.Command)
+	}
+
+	implicit := evalsByID["terminal-bench/implicit-workdir"]
+	if implicit.Workdir != "" {
+		t.Errorf("implicit-workdir Workdir = %q, want empty (auto-detect container WORKDIR)", implicit.Workdir)
+	}
+	if implicit.RepoCheckout != v1alpha1.RepoCheckoutVerifyOnly {
+		t.Errorf("implicit-workdir RepoCheckout = %q, want %q", implicit.RepoCheckout, v1alpha1.RepoCheckoutVerifyOnly)
+	}
+	if len(implicit.VerifyPaths) != 1 || implicit.VerifyPaths[0] != "examples/terminal-bench" {
+		t.Errorf("implicit-workdir VerifyPaths = %v, want [examples/terminal-bench]", implicit.VerifyPaths)
+	}
+}

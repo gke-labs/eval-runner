@@ -18,11 +18,13 @@ The `Manifest` in `examples/terminal-bench/.evals/list` is generated dynamically
 - Docker / Docker Compose requirements: if the task declares a compose file (`docker-compose.yaml`, `docker-compose.yml`, `compose.yaml`, or `compose.yml`) under `environment/` (or the task root), `{"type": "docker"}` is appended to `resources` so the controller provisions a Docker-in-Docker sidecar and configures `DOCKER_HOST` inside the `Sandbox`.
 
 For each Terminal-Bench task, two `Eval` entries are emitted:
-- **Agent-mode `Eval` (`terminal-bench/<name>`)**: Configured with an `agent` block:
-  - `agent.prepareCommand`: `["bash", "examples/terminal-bench/run-task.sh", "<name>", "prepare", "<workdir>"]`, which writes the prompt to `/workspace/out/instruction.md`.
+- **Agent-mode `Eval` (`terminal-bench/<name>`)**: Configured with an `agent` block and repository isolation:
+  - `workdir`: the task's absolute `WORKDIR` from `environment/Dockerfile` when declared (otherwise omitted so the controller auto-detects the container image's `WORKDIR`).
+  - `repoCheckout`: `"verify-only"`, removing `/workspace/repo` before the agent `Session` starts so benchmark solutions and grading tests are never readable during the agent phase, and restoring only `verifyPaths` (`["examples/terminal-bench"]`, plus `"<task>/tests"` when tasks live inside the repository) before verification.
+  - `agent.prepareCommand`: `["bash", "/workspace/repo/examples/terminal-bench/run-task.sh", "<name>", "prepare", "<workdir>"]`, which writes the prompt to `/workspace/out/instruction.md`.
   - `agent.instructionPath`: `"/workspace/out/instruction.md"`.
   - `agent.timeoutSeconds`: the task's declared `agent.timeout_sec` (capped at 7200 seconds).
-  - `command`: `["bash", "examples/terminal-bench/run-task.sh", "<name>", "verify", "<workdir>"]`, which runs verification after the agent loop ends.
+  - `command`: `["bash", "/workspace/repo/examples/terminal-bench/run-task.sh", "<name>", "verify", "<workdir>"]`, which runs verification after the agent loop ends.
   - The reference solution is never installed and `/solution` is never present in the sandbox.
 - **Oracle `Eval` (`terminal-bench/<name>/oracle`)**: Runs the one-shot `oracle` phase (`run-task.sh <name> oracle <workdir>`), which prepares the environment, runs the reference solution, and verifies.
 
