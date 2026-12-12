@@ -29,7 +29,7 @@ RUN pip install --no-cache-dir \
 RUN groupadd -g 1000 sandbox && \
     useradd -u 1000 -g 1000 -m -s /bin/bash sandbox
 
-RUN mkdir -p /workspace && ln -s /workspace/out /out && chown -R 1000:1000 /workspace /out
+RUN mkdir -p /var/lib/eval-runner /out && chown -R 1000:1000 /var/lib/eval-runner /out
 
 USER 1000:1000
-WORKDIR /workspace
+WORKDIR /var/lib/eval-runner

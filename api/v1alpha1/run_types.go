@@ -460,14 +460,14 @@ type EvalStatus struct {
 	// +optional
 	GKEClusterEndpoint string `json:"gkeClusterEndpoint,omitempty"`
 
-	// Artifacts records extra diagnostic logs and artifacts captured from /workspace/out/logs/ for this eval.
+	// Artifacts records extra diagnostic logs and artifacts captured from /out/logs/ for this eval.
 	// +optional
 	Artifacts []EvalArtifact `json:"artifacts,omitempty"`
 }
 
 // EvalArtifact records an extra diagnostic log or artifact captured for an eval.
 type EvalArtifact struct {
-	// Name is the safe relative filename captured from /workspace/out/logs/ (for example, litellm.log).
+	// Name is the safe relative filename captured from /out/logs/ (for example, litellm.log).
 	Name string `json:"name"`
 
 	// Path is the artifact store URI or path returned when storing this file.
@@ -677,6 +677,23 @@ type ManifestImage struct {
 	ManifestImageBuild `json:",inline"`
 }
 
+// ManifestRepoCheckoutMode controls whether and when the eval repository is checked out
+// into /var/lib/eval-runner/repo inside an eval or evalSet sandbox.
+// +kubebuilder:validation:Enum=always;none;verify-only
+type ManifestRepoCheckoutMode string
+
+const (
+	// RepoCheckoutAlways clones the eval repository into /var/lib/eval-runner/repo before the eval container starts (default).
+	RepoCheckoutAlways ManifestRepoCheckoutMode = "always"
+
+	// RepoCheckoutNone skips cloning the eval repository into the sandbox entirely.
+	RepoCheckoutNone ManifestRepoCheckoutMode = "none"
+
+	// RepoCheckoutVerifyOnly removes /var/lib/eval-runner/repo before the agent phase starts and restores
+	// verification files (or the repository) into /var/lib/eval-runner/repo before running the verify command.
+	RepoCheckoutVerifyOnly ManifestRepoCheckoutMode = "verify-only"
+)
+
 // ManifestEval describes a single eval discovered from .evals/list.
 type ManifestEval struct {
 	// ID is the unique stable identifier for the eval (e.g. triage/runbook_lookup).
@@ -684,8 +701,22 @@ type ManifestEval struct {
 	ID string `json:"id"`
 
 	// Workdir is the directory to run the eval from.
+	// Relative paths are resolved inside /var/lib/eval-runner/repo; sandbox evals may also specify an
+	// absolute path inside the container (e.g. "/app" or "/workspace").
 	// +optional
 	Workdir string `json:"workdir,omitempty"`
+
+	// RepoCheckout controls whether and when the eval repository is checked out into /var/lib/eval-runner/repo.
+	// Defaults to "always". "none" skips cloning the repository; "verify-only" (agent evals only)
+	// removes /var/lib/eval-runner/repo before the agent session begins and restores files for verification.
+	// +optional
+	RepoCheckout ManifestRepoCheckoutMode `json:"repoCheckout,omitempty"`
+
+	// VerifyPaths specifies repository-relative file or directory paths staged before removing
+	// /var/lib/eval-runner/repo and restored into /var/lib/eval-runner/repo before verification.
+	// Valid only on agent evals with repoCheckout "verify-only".
+	// +optional
+	VerifyPaths []string `json:"verifyPaths,omitempty"`
 
 	// Spec is the framework-specific eval reference (e.g. file.py@task_fn).
 	// +kubebuilder:validation:Required
@@ -774,8 +805,19 @@ type ManifestEvalSet struct {
 	ImageBuild *ManifestImageBuild `json:"imageBuild,omitempty"`
 
 	// Workdir is the default working directory for evals in this set.
+	// Relative paths are resolved inside /var/lib/eval-runner/repo; sandbox evalSets may also specify an
+	// absolute path inside the container (e.g. "/app" or "/workspace").
 	// +optional
 	Workdir string `json:"workdir,omitempty"`
+
+	// RepoCheckout is the default repository checkout mode for evals in this set ("always", "none", or "verify-only").
+	// +optional
+	RepoCheckout ManifestRepoCheckoutMode `json:"repoCheckout,omitempty"`
+
+	// VerifyPaths specifies default repository-relative file or directory paths staged and restored
+	// for verification on agent evals using repoCheckout "verify-only".
+	// +optional
+	VerifyPaths []string `json:"verifyPaths,omitempty"`
 
 	// Resources specifies the default declarative resource requirements for the eval set's sandbox.
 	// +optional

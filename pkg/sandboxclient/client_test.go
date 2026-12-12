@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -716,5 +718,115 @@ func TestSandboxClient_KeepaliveParams(t *testing.T) {
 	}
 	if *fakeClient.KeepaliveParams != customKP {
 		t.Errorf("expected KeepaliveParams %+v, got %+v", customKP, *fakeClient.KeepaliveParams)
+	}
+}
+
+func TestSandboxdClient_WriteFile(t *testing.T) {
+	var putMode, putPath, putBody, putAuth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		putPath = r.URL.Path
+		putMode = r.URL.Query().Get("mode")
+		putAuth = r.Header.Get("Authorization")
+		bodyBytes, _ := io.ReadAll(r.Body)
+		putBody = string(bodyBytes)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	client := &sandboxdClient{
+		httpClient:  server.Client(),
+		restBaseURL: server.URL,
+		authToken:   "secret-token",
+	}
+
+	if err := client.WriteFile(t.Context(), ".eval-runner-verify.tar.gz", []byte("tar-bytes"), 0o600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+	if putPath != "/v1/files/.eval-runner-verify.tar.gz" || putMode != "0600" || putBody != "tar-bytes" || putAuth != "Bearer secret-token" {
+		t.Errorf("unexpected PUT request: path=%q mode=%q body=%q auth=%q", putPath, putMode, putBody, putAuth)
+	}
+}
+
+func TestSandboxdClient_ExecuteAbsoluteCwdOutsideWorkspaceRoot(t *testing.T) {
+	mockServer := &mockProcessServer{
+		execResp: &processv1.ExecuteResponse{ExitCode: 0},
+	}
+
+	grpcServer := grpc.NewServer()
+	processv1.RegisterProcessServiceServer(grpcServer, mockServer)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	defer func() { _ = listener.Close() }()
+	go func() { _ = grpcServer.Serve(listener) }()
+	defer grpcServer.Stop()
+
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc dial failed: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	client := &sandboxdClient{
+		grpcConn:      conn,
+		processClient: processv1.NewProcessServiceClient(conn),
+	}
+
+	// 1. Paths outside SandboxWorkspaceRoot (/app and container /workspace) are translated via POSIX sh cd+exec with nil gRPC Cwd.
+	for _, externalCwd := range []string{"/app", "/workspace"} {
+		if _, err := client.Execute(t.Context(), ProcessConfig{
+			Command: []string{"bash", "-c", "pwd"},
+			Cwd:     externalCwd,
+		}); err != nil {
+			t.Fatalf("Execute(%s) failed: %v", externalCwd, err)
+		}
+		if mockServer.lastReq.GetConfig().Cwd != nil {
+			t.Errorf("expected nil gRPC Cwd for %s outside %s, got %q", externalCwd, discovery.SandboxWorkspaceRoot, mockServer.lastReq.GetConfig().GetCwd())
+		}
+		wantCmd := []string{"/bin/sh", "-c", `cd -- "$1" && shift && exec "$@"`, "_", externalCwd, "bash", "-c", "pwd"}
+		if len(mockServer.lastReq.GetConfig().GetCommand()) != len(wantCmd) {
+			t.Fatalf("unexpected wrapped command for %s: got %v, want %v", externalCwd, mockServer.lastReq.GetConfig().GetCommand(), wantCmd)
+		}
+		for i := range wantCmd {
+			if mockServer.lastReq.GetConfig().GetCommand()[i] != wantCmd[i] {
+				t.Errorf("wrapped command[%d] for %s = %q, want %q", i, externalCwd, mockServer.lastReq.GetConfig().GetCommand()[i], wantCmd[i])
+			}
+		}
+	}
+
+	// 2. Relative path ("repo") and paths inside SandboxWorkspaceRoot pass Cwd directly.
+	for _, inRootCwd := range []string{"repo", discovery.SandboxWorkspaceRoot, discovery.SandboxRepoDirectory} {
+		if _, err := client.Execute(t.Context(), ProcessConfig{
+			Command: []string{"pwd"},
+			Cwd:     inRootCwd,
+		}); err != nil {
+			t.Fatalf("Execute(%s) failed: %v", inRootCwd, err)
+		}
+		if mockServer.lastReq.GetConfig().GetCwd() != inRootCwd {
+			t.Errorf("expected direct gRPC Cwd %q, got %q", inRootCwd, mockServer.lastReq.GetConfig().GetCwd())
+		}
+		if len(mockServer.lastReq.GetConfig().GetCommand()) != 1 || mockServer.lastReq.GetConfig().GetCommand()[0] != "pwd" {
+			t.Errorf("expected unwrapped command [pwd] for %q, got %v", inRootCwd, mockServer.lastReq.GetConfig().GetCommand())
+		}
+	}
+
+	// 3. WithWorkspaceRoot("/workspace") preserves pre-rollout --root-dir=/workspace semantics.
+	var legacyOptions ClientOptions
+	WithWorkspaceRoot("/workspace")(&legacyOptions)
+	if legacyOptions.WorkspaceRoot != "/workspace" {
+		t.Fatalf("WithWorkspaceRoot set %q, want /workspace", legacyOptions.WorkspaceRoot)
+	}
+	legacyClient := &sandboxdClient{
+		grpcConn:      conn,
+		processClient: processv1.NewProcessServiceClient(conn),
+		workspaceRoot: legacyOptions.WorkspaceRoot,
+	}
+	if got := legacyClient.asyncTaskDirectory("exec-1"); got != "/workspace/out/.sandbox-tasks/exec-1" {
+		t.Errorf("legacy asyncTaskDirectory = %q, want /workspace/out/.sandbox-tasks/exec-1", got)
 	}
 }

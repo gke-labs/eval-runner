@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -55,10 +54,10 @@ const (
 	// sandboxes beyond the first for a taskSet that declares setupCommand.
 	minPendingTasksPerScaleOutSandboxWithSetup = 2
 
-	// clearWorkspaceOutScript removes all contents inside /workspace/out and
-	// /workspace/logs/verifier without unlinking either directory inode itself
-	// so the /out and /logs/verifier SubPath volume mounts stay bound.
-	clearWorkspaceOutScript = `for dir in /workspace/out /workspace/logs/verifier; do mkdir -p "$dir" && for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do [ -e "$entry" ] || [ -L "$entry" ] || continue; rm -rf -- "$entry"; done; done`
+	// clearWorkspaceOutScript removes all contents inside /out and /logs/verifier
+	// without unlinking either mountpoint inode itself so the SubPath volume mounts
+	// stay bound on both pre- and post-rollout sandboxes.
+	clearWorkspaceOutScript = `for dir in /out /logs/verifier; do mkdir -p "$dir" && for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do [ -e "$entry" ] || [ -L "$entry" ] || continue; rm -rf -- "$entry"; done; done`
 )
 
 type runEvalSetPools struct {
@@ -258,6 +257,9 @@ func isEvalEligibleForEvalSetPool(manifestEval v1alpha1.ManifestEval, evalSet v1
 	if (evalDocker || evalKindCluster) && !equality.Semantic.DeepEqual(discovery.DockerResourceLimits(manifestEval), discovery.EvalSetDockerResourceLimits(evalSet)) {
 		return false
 	}
+	if effectiveRepoCheckoutMode(manifestEval.RepoCheckout) != effectiveRepoCheckoutMode(evalSet.RepoCheckout) {
+		return false
+	}
 	return true
 }
 
@@ -293,18 +295,6 @@ func warmSandboxEvalEnv(model string, warm *warmSandbox) map[string]string {
 		return evalModelEnv(model)
 	}
 	return evalProcessEnv(model, warm.gcpProject, warm.gkeCluster, warm.gkeClusterEndpoint)
-}
-
-func evalSetCommandWorkingDirectory(run *v1alpha1.Run, workdir string) string {
-	baseDirectory := "repo"
-	if run.Spec.Repo.URL == "" {
-		baseDirectory = "/workspace"
-	}
-	trimmedWorkdir := strings.TrimSpace(workdir)
-	if trimmedWorkdir == "" {
-		return baseDirectory
-	}
-	return path.Join(baseDirectory, trimmedWorkdir)
 }
 
 func (r *RunReconciler) maxEvalSetSetupFailures() int {
@@ -772,7 +762,7 @@ func (r *RunReconciler) buildTaskSetSandbox(
 		ServerCertSecret:       pki.ServerSecretName(sandboxName),
 		CAConfigMap:            pki.DefaultCAConfigMapName,
 		SandboxdImage:          r.sandboxdImage(),
-		CloneRepo:              run.Spec.Repo.URL != "",
+		CloneRepo:              shouldCloneRepo(run, taskSet.RepoCheckout),
 		StepTimeoutSeconds:     int(r.executionStepTimeout().Seconds()),
 		SandboxEval:            true,
 		Docker:                 requiresDocker,
@@ -784,6 +774,25 @@ func (r *RunReconciler) buildTaskSetSandbox(
 		ImageRegistry:          imageRegistry,
 		ResolvedImages:         evalSetResolvedImages,
 	})
+}
+
+func sandboxWorkspaceRootFromPod(pod *corev1.Pod) string {
+	if pod == nil {
+		return ""
+	}
+	for _, container := range pod.Spec.Containers {
+		for _, args := range [][]string{container.Command, container.Args} {
+			for index, arg := range args {
+				if rootDirectory, ok := strings.CutPrefix(arg, "--root-dir="); ok && rootDirectory != "" {
+					return rootDirectory
+				}
+				if arg == "--root-dir" && index+1 < len(args) && args[index+1] != "" {
+					return args[index+1]
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func (r *RunReconciler) newTaskSetSandboxClient(
@@ -810,6 +819,9 @@ func (r *RunReconciler) newTaskSetSandboxClient(
 	}
 	if tlsConfig := r.pki().ClientTLSConfig(sandbox.Name, sandbox.Namespace); tlsConfig != nil {
 		options = append(options, sandboxclient.WithTLSConfig(tlsConfig))
+	}
+	if workspaceRoot := sandboxWorkspaceRootFromPod(pod); workspaceRoot != "" {
+		options = append(options, sandboxclient.WithWorkspaceRoot(workspaceRoot))
 	}
 	factory := r.ClientFactory
 	if factory == nil {
@@ -1643,8 +1655,8 @@ func (r *RunReconciler) reconcileBootingWarmSandbox(
 	}()
 
 	setupExecutionID := fmt.Sprintf("%s-setup", warm.sandboxName)
-	workingDirectory := evalSetCommandWorkingDirectory(run, taskSet.Workdir)
 	startContext, startCancel := r.stepContext(ctx, run.Status.ExecutionDeadline, r.executionStepTimeout())
+	workingDirectory := resolveSandboxWorkingDir(startContext, run, taskSet.RepoCheckout, taskSet.Workdir, evalPhaseCommand, sandboxClient)
 	startErr := sandboxClient.StartAsync(startContext, setupExecutionID, sandboxclient.ProcessConfig{
 		Command: taskSet.SetupCommand,
 		Cwd:     workingDirectory,
@@ -2038,8 +2050,8 @@ func (r *RunReconciler) startWarmSandboxReset(
 
 	warm.resetCount++
 	resetExecutionID := fmt.Sprintf("%s-reset-%d", warm.sandboxName, warm.resetCount)
-	workingDirectory := evalSetCommandWorkingDirectory(run, taskSet.Workdir)
 	startContext, startCancel := r.stepContext(ctx, run.Status.ExecutionDeadline, r.executionStepTimeout())
+	workingDirectory := resolveSandboxWorkingDir(startContext, run, taskSet.RepoCheckout, taskSet.Workdir, evalPhaseCommand, sandboxClient)
 	startErr := sandboxClient.StartAsync(startContext, resetExecutionID, sandboxclient.ProcessConfig{
 		Command: taskSet.ResetCommand,
 		Cwd:     workingDirectory,
@@ -2435,8 +2447,8 @@ func (r *RunReconciler) leasePendingTasksToIdleSandboxes(
 					return
 				}
 
-				// Clear /workspace/out contents before starting the task so results.json and
-				// /workspace/out/logs/ never leak from the previous task.
+				// Clear SandboxOutDirectory contents before starting the task so results.json and
+				// /out/logs/ never leak from the previous task.
 				cleanContext, cleanCancel := r.stepContext(ctx, run.Status.ExecutionDeadline, r.executionStepTimeout())
 				cleanResult, cleanErr := executeSandboxWithTimeout(cleanContext, sandboxClient, sandboxclient.ProcessConfig{
 					Command: clearWorkspaceOutCommand(),
@@ -2447,7 +2459,7 @@ func (r *RunReconciler) leasePendingTasksToIdleSandboxes(
 					if cleanResult != nil {
 						exitCode = cleanResult.ExitCode
 					}
-					logger.Info("Failed to clean /workspace/out on warm taskSet sandbox; deleting sandbox", "sandbox", item.warm.sandboxName, "exitCode", exitCode, "error", cleanErr)
+					logger.Info("Failed to clean sandbox out directory on warm taskSet sandbox; deleting sandbox", "sandbox", item.warm.sandboxName, "exitCode", exitCode, "error", cleanErr)
 					if closeErr := sandboxClient.Close(); closeErr != nil {
 						logger.V(1).Info("Failed to close taskSet sandbox client after clean failure", "error", closeErr)
 					}
@@ -2458,8 +2470,8 @@ func (r *RunReconciler) leasePendingTasksToIdleSandboxes(
 				}
 
 				executionID := asyncTaskExecutionID(run.Name, item.selectedTask)
-				workingDirectory := evalSetCommandWorkingDirectory(run, item.manifestTask.Workdir)
 				startContext, startCancel := r.stepContext(ctx, run.Status.ExecutionDeadline, r.executionStepTimeout())
+				workingDirectory := resolveSandboxWorkingDir(startContext, run, item.manifestTask.RepoCheckout, item.manifestTask.Workdir, evalPhaseCommand, sandboxClient)
 				startErr := sandboxClient.StartAsync(startContext, executionID, sandboxclient.ProcessConfig{
 					Command: item.manifestTask.Command,
 					Cwd:     workingDirectory,

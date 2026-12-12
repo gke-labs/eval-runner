@@ -5526,3 +5526,70 @@ func TestEvalSetPool_DockerResource(t *testing.T) {
 		t.Errorf("expected eval without docker resource to be ineligible for docker evalSet pool")
 	}
 }
+
+func TestSandboxWorkspaceRootFromPod(t *testing.T) {
+	testCases := []struct {
+		name string
+		pod  *corev1.Pod
+		want string
+	}{
+		{
+			name: "nil pod",
+			pod:  nil,
+			want: "",
+		},
+		{
+			name: "pre-rollout pod with --root-dir=/workspace",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "eval", Command: []string{"/sandboxd-bin/sandboxd", "--root-dir=/workspace", "--rest-port=8080"}},
+					},
+				},
+			},
+			want: "/workspace",
+		},
+		{
+			name: "post-rollout pod with --root-dir=/var/lib/eval-runner",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "eval", Command: []string{"/sandboxd-bin/sandboxd", "--root-dir=" + discovery.SandboxWorkspaceRoot}},
+					},
+				},
+			},
+			want: discovery.SandboxWorkspaceRoot,
+		},
+		{
+			name: "separate --root-dir argument in Args",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "dind", Command: []string{"dockerd"}},
+						{Name: "eval", Args: []string{"--root-dir", "/workspace"}},
+					},
+				},
+			},
+			want: "/workspace",
+		},
+		{
+			name: "pod without --root-dir flag",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "eval", Command: []string{"/sandboxd-bin/sandboxd"}},
+					},
+				},
+			},
+			want: "",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := sandboxWorkspaceRootFromPod(testCase.pod); got != testCase.want {
+				t.Errorf("sandboxWorkspaceRootFromPod() = %q, want %q", got, testCase.want)
+			}
+		})
+	}
+}

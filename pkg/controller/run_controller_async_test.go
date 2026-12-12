@@ -107,7 +107,7 @@ func TestReconcileAsyncSandboxTask_StartPollRunningAndCompleted(t *testing.T) {
 	}
 	createReadySandboxPod(t, kubeClient, sandboxList.Items[0].Name, "10.244.1.10")
 
-	// Turn 2: ensure /workspace/out, call StartAsync, persist ExecutionID, keep sandbox, requeue.
+	// Turn 2: ensure SandboxOutDirectory, call StartAsync, persist ExecutionID, keep sandbox, requeue.
 	result, err := reconciler.Reconcile(t.Context(), req)
 	if err != nil {
 		t.Fatalf("turn 2 error: %v", err)
@@ -115,8 +115,9 @@ func TestReconcileAsyncSandboxTask_StartPollRunningAndCompleted(t *testing.T) {
 	if !result.Requeue {
 		t.Errorf("turn 2 expected Requeue=true, got %+v", result)
 	}
-	if len(fakeClient.Calls) != 1 || strings.Join(fakeClient.Calls[0].Command, " ") != "mkdir -p /workspace/out" {
-		t.Errorf("expected mkdir -p /workspace/out call, got %+v", fakeClient.Calls)
+	wantMkdir := "mkdir -p " + discovery.SandboxOutDirectory
+	if len(fakeClient.Calls) != 1 || strings.Join(fakeClient.Calls[0].Command, " ") != wantMkdir {
+		t.Errorf("expected %q call, got %+v", wantMkdir, fakeClient.Calls)
 	}
 	if len(fakeClient.StartAsyncCalls) != 1 {
 		t.Fatalf("expected 1 StartAsync call, got %d", len(fakeClient.StartAsyncCalls))

@@ -31,7 +31,7 @@ import (
 )
 
 const (
-	taskLogsSandboxDirectory    = "/workspace/out/logs"
+	taskLogsSandboxDirectory    = "/out/logs"
 	taskLogsReadPathPrefix      = "/out/logs"
 	taskArtifactStoragePrefix   = "logs-"
 	defaultMaxTaskArtifacts     = 20

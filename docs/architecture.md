@@ -269,16 +269,16 @@ The reconciliation loop in `pkg/controller/run_controller.go` operates as a stat
    - Once the pod is ready, the controller dials the pod IP directly on `:9090` using `pkg/sandboxclient` and executes discovery through discrete steps:
      - **Step 1 (`git clone`)**: `git clone -- <url> repo`. If the clone exits non-zero, it retries up to N times (default: 5, configured via `--max-discovery-attempts`) with backoff (5s, 10s, 20s, 40s), cleaning up any partial directory before retrying. All attempts are bounded by the discovery deadline. If all attempts are exhausted, the Run fails and the attempt count is recorded in `status.message`.
      - **Step 2 (`git checkout`)**: `git checkout <commit>` with working directory `repo`. If checkout exits non-zero, the Run fails immediately without retry (commit not found is permanent).
-     - **Step 3 (`./.evals/list` to file)**: Executes `sh -c "mkdir -p /workspace/out && ./.evals/list > /workspace/out/manifest.json"` inside `repo` without retries. Outcomes are typed into distinct failure messages:
+     - **Step 3 (`./.evals/list` to file)**: Executes `sh -c "mkdir -p /var/lib/eval-runner/out && ./.evals/list > /var/lib/eval-runner/out/manifest.json"` inside `repo` without retries. Outcomes are typed into distinct failure messages:
        - Missing executable (`codes.NotFound` / not found)
        - Non-executable permissions (`codes.PermissionDenied` / permission denied)
        - Non-zero exit code
        - Output limit exceeded
        - Invalid JSON
-   - **Timeout**: The per-step execution context timeout is derived from the remaining discovery deadline budget (capped at `5*time.Minute`).
+    - **Timeout**: The per-step execution context timeout is derived from the remaining discovery deadline budget (capped at `5*time.Minute`).
 4. **Manifest Retrieval and Limits**:
    - The controller pulls the written manifest file via sandboxd REST `ReadFile` (`/out/manifest.json`).
-   - Sandboxd resolves paths relative to `--root-dir=/workspace`, mapping `/out/manifest.json` directly to `/workspace/out/manifest.json`.
+   - Sandboxd resolves paths relative to `--root-dir=/var/lib/eval-runner`, mapping `/out/manifest.json` directly to `/var/lib/eval-runner/out/manifest.json`.
    - The read is bounded by the sandboxclient read limit (10 MiB) and checked controller-side against the 1 MiB manifest size cap (`MaxManifestBytes`).
 5. **Manifest Parsing, Validation, and Storage**:
    - The manifest bytes are parsed into a JSON `Manifest` (`pkg/discovery/manifest.go`).
@@ -307,7 +307,7 @@ To prevent orphaned sandboxes:
 
 The discovery sandbox pod implements deployment topology B and concept §3.2 ("empty resources = zero privilege"):
 - **InitContainer injection (Topology B)**: `install-sandboxd` initContainer copies `/usr/local/bin/sandboxd` from the pinned image `us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/sandboxd:v20261015-v1.0.7` into a shared `/sandboxd-bin` emptyDir volume.
-- **Agent Container**: Runs `alpine/git:v2.47.2` invoking `/sandboxd-bin/sandboxd --root-dir=/workspace --rest-port=8080 --grpc-port=9090`. All commands execute in the base image's rootfs where `git` is available.
+- **Agent Container**: Runs `alpine/git:v2.47.2` invoking `/sandboxd-bin/sandboxd --root-dir=/var/lib/eval-runner --rest-port=8080 --grpc-port=9090`. All commands execute in the base image's rootfs where `git` is available.
 - **Ports & Readiness**: Exposes port `:8080` (REST FilesystemService and health probe) and `:9090` (gRPC ProcessService). Readiness probe checks HTTP GET `/v1/health` on port `:8080`.
 - **No ServiceAccount token**: `automountServiceAccountToken: false`. No token volume is projected.
 - **Non-root**: `runAsNonRoot: true`, `runAsUser: 1000`, `runAsGroup: 1000`, `fsGroup: 1000`.
@@ -322,7 +322,7 @@ The discovery sandbox pod implements deployment topology B and concept §3.2 ("e
 When a `Run` specifies `spec.model`, after discovery completes, the controller executes evals inside sandboxes (ADR-016, ADR-025):
 - **One sandbox per eval**: Each eval executes in its own dedicated sandbox running `inspect eval --limit a-b` (evaluating a window specified by `spec.sampleRange`), **not one pod per sample**. The sandbox pod is reclaimed as soon as the eval completes.
 - **Model Credentials**: Eval sandboxes and pods NEVER receive or hold real model credentials; real credentials belong exclusively to the controller and service portals. Sample-runner pods hold placeholder values (set as literal environment variables like `GEMINI_API_KEY=placeholder-model-credential` by the controller) so that evaluation SDKs make requests normally; the service portal swaps in authentic credentials on egress. Sandbox evals (non-sample-runner) are unchanged. Without a connected service portal, the provider rejects the placeholder at once and the eval fails promptly with an authentication error.
-- **Inspect Execution**: The sandbox executes `inspect eval <spec> --model <model> --limit <start>-<end>` (or `1..limit`) and writes output logs to `/workspace/out/<eval-log>.json`.
+- **Inspect Execution**: The sandbox executes `inspect eval <spec> --model <model> --limit <start>-<end>` (or `1..limit`) and writes output logs to `/var/lib/eval-runner/out/<eval-log>.json` (via `/out`).
 - **Result Retrieval and Metrics**: The controller pulls the Inspect log via sandboxd REST `ReadFile`, parses sample scores, computes single-eval success rate and 95% confidence intervals (Wilson score interval for binary scores, Student's t-interval for continuous scores), extracts token usage (`input`, `output`, `total`), writes the log and `summary.json` to the artifact sink, and updates `Run.status.evals[]`.
 - **Terminal Immutability**: When all evals complete, `Run.status.phase` is set to `Completed` (or `Failed`). Once terminal, Runs are strictly immutable (ADR-025); new sample windows are evaluated by spawning fresh batch Runs.
 - **Restart Resilience and Single Retry Rule**: Eval status (`Phase=Completed`, sample counts, and log path) is persisted before eval sandboxes are deleted, and controller restarts rescue already scored evals whose sandboxes are missing rather than marking them failed. When status lacks sample counts and log path, the controller probes the artifact sink for summary.json at the eval's derived storage path to rescue completed evals. In-flight evals interrupted by a controller restart are detected via sandbox process-instance tracking, their dirty sandboxes are deleted, and the evals are reset to `Pending` with an incremented `restarts` count to re-run from scratch in a fresh, clean sandbox with a renewed per-eval timeout under the remaining Run execution deadline. Furthermore, an in-flight eval whose sandbox or pod is lost, failed, or finished before producing a result follows the same restart path: the old sandbox is deleted and the eval is retried in a fresh sandbox. These infrastructure failure retries are bounded to a fixed limit (3 attempts: 1 initial run plus up to 2 retries); if attempts are exhausted, the eval fails terminally with its message reporting the attempt count and last failure reason. Restarts caused by controller restarts do not count toward this bound and remain limited only by the Run's execution deadline. Setup-step failures (init containers for clone/checkout), model-call failures, and errors while executing inside the pod stay terminal in this slice.
@@ -470,7 +470,7 @@ sequenceDiagram
     Pod->>Git: git clone repo.url
     Git-->>Pod: Repository data
     Ctrl->>Pod: gRPC Execute: git checkout repo.commit (cwd=repo)
-    Ctrl->>Pod: gRPC Execute: mkdir -p /workspace/out && ./.evals/list > /workspace/out/manifest.json (cwd=repo)
+    Ctrl->>Pod: gRPC Execute: mkdir -p /var/lib/eval-runner/out && ./.evals/list > /var/lib/eval-runner/out/manifest.json (cwd=repo)
     Pod-->>Ctrl: gRPC ExecuteResponse (exit_code, stderr)
     Ctrl->>Pod: REST ReadFile: /out/manifest.json (10 MiB limit)
     Pod-->>Ctrl: Raw manifest.json bytes

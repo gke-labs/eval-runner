@@ -15,6 +15,7 @@
 package sandboxclient
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -23,7 +24,9 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -100,6 +103,10 @@ type Client interface {
 	// ReadFile retrieves a file from the sandbox filesystem via REST.
 	ReadFile(ctx context.Context, path string) ([]byte, error)
 
+	// WriteFile writes content to a file in the sandbox filesystem via REST,
+	// creating parent directories automatically and setting the given Unix file mode.
+	WriteFile(ctx context.Context, filePath string, data []byte, mode os.FileMode) error
+
 	// Close releases any underlying network connections.
 	Close() error
 }
@@ -121,6 +128,7 @@ func (f FactoryFunc) NewClient(podIP string, opts ...Option) (Client, error) {
 type ClientOptions struct {
 	GRPCPort           int
 	RESTPort           int
+	WorkspaceRoot      string
 	StdoutLimit        int64
 	StderrLimit        int64
 	ReadFileLimit      int64
@@ -133,6 +141,14 @@ type ClientOptions struct {
 
 // Option configures ClientOptions.
 type Option func(*ClientOptions)
+
+// WithWorkspaceRoot overrides the sandboxd --root-dir path used for async task state
+// and working directory translation.
+func WithWorkspaceRoot(workspaceRoot string) Option {
+	return func(o *ClientOptions) {
+		o.WorkspaceRoot = workspaceRoot
+	}
+}
 
 // WithKeepaliveParams overrides the gRPC keepalive parameters.
 func WithKeepaliveParams(kp keepalive.ClientParameters) Option {
@@ -304,12 +320,17 @@ func New(podIP string, opts ...Option) (Client, error) {
 	}
 	restBaseURL := fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(podIP, fmt.Sprintf("%d", options.RESTPort)))
 
+	workspaceRoot := strings.TrimSpace(options.WorkspaceRoot)
+	if workspaceRoot == "" {
+		workspaceRoot = defaultWorkspaceRoot
+	}
+
 	return &sandboxdClient{
 		grpcConn:      conn,
 		processClient: processv1.NewProcessServiceClient(conn),
 		httpClient:    httpClient,
 		restBaseURL:   restBaseURL,
-		workspaceRoot: defaultWorkspaceRoot,
+		workspaceRoot: workspaceRoot,
 		stdoutLimit:   options.StdoutLimit,
 		stderrLimit:   options.StderrLimit,
 		readFileLimit: options.ReadFileLimit,
@@ -331,15 +352,43 @@ func (c *sandboxdClient) effectiveStderrLimit() int64 {
 	return discovery.MaxStderrBytes
 }
 
+func isAbsolutePathOutsideRoot(cwd, workspaceRoot string) bool {
+	if !path.IsAbs(cwd) {
+		return false
+	}
+	cleanRoot := path.Clean(workspaceRoot)
+	if cleanRoot == "" || cleanRoot == "." {
+		cleanRoot = defaultWorkspaceRoot
+	}
+	if cleanRoot == "/" {
+		return false
+	}
+	cleanCwd := path.Clean(cwd)
+	return cleanCwd != cleanRoot && !strings.HasPrefix(cleanCwd, cleanRoot+"/")
+}
+
 func (c *sandboxdClient) Execute(ctx context.Context, cfg ProcessConfig) (*ExecuteResult, error) {
+	command := cfg.Command
+	cwd := cfg.Cwd
+	if len(command) > 0 && isAbsolutePathOutsideRoot(cwd, c.workspaceRoot) {
+		// sandboxd confines ProcessConfig.Cwd under its --root-dir (/var/lib/eval-runner),
+		// turning "/app" or "/workspace" into "<root-dir>/app". Change directory via POSIX sh
+		// so container paths outside workspaceRoot execute in the requested working directory.
+		wrapped := make([]string, 0, 5+len(command))
+		wrapped = append(wrapped, "/bin/sh", "-c", `cd -- "$1" && shift && exec "$@"`, "_", path.Clean(cwd))
+		wrapped = append(wrapped, command...)
+		command = wrapped
+		cwd = ""
+	}
+
 	req := &processv1.ExecuteRequest{
 		Config: &processv1.ProcessConfig{
-			Command: cfg.Command,
+			Command: command,
 			EnvVars: cfg.Env,
 		},
 	}
-	if cfg.Cwd != "" {
-		req.Config.Cwd = &cfg.Cwd
+	if cwd != "" {
+		req.Config.Cwd = &cwd
 	}
 
 	stdoutLimit := c.effectiveStdoutLimit()
@@ -402,9 +451,20 @@ const (
 	tailReadChunkSize     = 32 * 1024
 )
 
-func (c *sandboxdClient) readFileWithReader(ctx context.Context, filePath string, readBody func(io.Reader) ([]byte, error)) (_ []byte, returnErr error) {
+func (c *sandboxdClient) fileURL(filePath string) string {
 	cleanPath := strings.TrimPrefix(filePath, "/")
-	requestURL := fmt.Sprintf("%s/v1/files/%s", c.restBaseURL, cleanPath)
+	if cleanPath == "" {
+		return fmt.Sprintf("%s/v1/files/", c.restBaseURL)
+	}
+	segments := strings.Split(cleanPath, "/")
+	for i, segment := range segments {
+		segments[i] = url.PathEscape(segment)
+	}
+	return fmt.Sprintf("%s/v1/files/%s", c.restBaseURL, strings.Join(segments, "/"))
+}
+
+func (c *sandboxdClient) readFileWithReader(ctx context.Context, filePath string, readBody func(io.Reader) ([]byte, error)) (_ []byte, returnErr error) {
+	requestURL := c.fileURL(filePath)
 
 	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
@@ -439,6 +499,42 @@ func (c *sandboxdClient) readFileWithReader(ctx context.Context, filePath string
 	}
 
 	return readBody(resp.Body)
+}
+
+func (c *sandboxdClient) WriteFile(ctx context.Context, filePath string, data []byte, mode os.FileMode) (returnErr error) {
+	permissions := mode.Perm()
+	if permissions == 0 {
+		permissions = 0o644
+	}
+	requestURL := fmt.Sprintf("%s?mode=0%03o", c.fileURL(filePath), permissions)
+
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPut, requestURL, bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("failed to create HTTP PUT request: %w", err)
+	}
+	if c.authToken != "" {
+		httpRequest.Header.Set("Authorization", "Bearer "+c.authToken)
+	}
+
+	resp, err := c.httpClient.Do(httpRequest)
+	if err != nil {
+		return fmt.Errorf("failed to execute HTTP PUT for %s: %w", filePath, err)
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil && returnErr == nil {
+			returnErr = fmt.Errorf("close response body: %w", closeErr)
+		}
+	}()
+
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes))
+		if readErr != nil {
+			return fmt.Errorf("failed to read response body for %s: %w", filePath, readErr)
+		}
+		return fmt.Errorf("HTTP PUT %s failed with status %d: %s", filePath, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	return nil
 }
 
 func (c *sandboxdClient) readFile(ctx context.Context, filePath string, limit int64) ([]byte, error) {

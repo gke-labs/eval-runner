@@ -934,7 +934,7 @@ func (r *RunReconciler) reconcileRunningPrebuild(
 
 	if prebuildStatus.ExecutionID == "" {
 		executionID := prebuildExecutionID(run.Name, prebuildStatus.Name)
-		workingDirectory := "/workspace"
+		workingDirectory := discovery.SandboxWorkspaceRoot
 		if run.Spec.Repo.URL != "" {
 			workingDirectory = "repo"
 		}

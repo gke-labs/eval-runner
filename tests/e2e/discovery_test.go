@@ -627,6 +627,9 @@ spec:
 				if session.Status.Phase != v1alpha1.SessionPhaseSucceeded || session.Status.Outcome != v1alpha1.SessionOutcomeCompleted {
 					t.Errorf("Expected Session %s Succeeded/Completed, got %s/%s (msg=%q)", solveTask.SessionName, session.Status.Phase, session.Status.Outcome, session.Status.Message)
 				}
+				if session.Spec.WorkingDir != "/app" {
+					t.Errorf("Expected Session %s WorkingDir=/app, got %q", solveTask.SessionName, session.Spec.WorkingDir)
+				}
 				if session.Status.Turns == 0 || session.Status.MessageCount == 0 {
 					t.Errorf("Expected Session %s to record turns and messages, got turns=%d messageCount=%d", solveTask.SessionName, session.Status.Turns, session.Status.MessageCount)
 				}
@@ -655,6 +658,16 @@ spec:
 			}
 			if noopTask.MeanScore == nil || *noopTask.MeanScore != 0.0 {
 				t.Errorf("Expected meanScore 0.0 for failing verify with noop model, got %v", noopTask.MeanScore)
+			}
+			if noopTask.SessionName != "" {
+				noopSessionJSON := harness.runCmd("kubectl", "get", "session", noopTask.SessionName, "-n", "eval-runner", "-o", "json")
+				var noopSession v1alpha1.Session
+				if err := json.Unmarshal([]byte(noopSessionJSON), &noopSession); err != nil {
+					t.Fatalf("failed to unmarshal Session %s: %v", noopTask.SessionName, err)
+				}
+				if noopSession.Spec.WorkingDir != "/app" {
+					t.Errorf("Expected noop Session %s WorkingDir=/app (detected from container WORKDIR), got %q", noopTask.SessionName, noopSession.Spec.WorkingDir)
+				}
 			}
 
 			nodeContainer := fmt.Sprintf("%s-control-plane", harness.clusterName)

@@ -68,7 +68,7 @@ The egress mediation and policy enforcement layer (`gke-labs/service-portals`, c
 Use `Service Portal` rather than "proxy", "egress proxy", or "gateway".
 
 ### Artifact Sink
-The controller-owned storage backend (`pkg/artifacts.ArtifactSink` — GCS, local directory, or in-memory) where discovered manifests, `Trajectory` logs, captured eval artifacts (`/workspace/out/logs/`), `Prebuild` cache markers, `Comparison` summaries, and recorded replay trajectories are stored. Sandboxes never receive credentials for the `ArtifactSink`.
+The controller-owned storage backend (`pkg/artifacts.ArtifactSink` — GCS, local directory, or in-memory) where discovered manifests, `Trajectory` logs, captured eval artifacts (`/out/logs/`), `Prebuild` cache markers, `Comparison` summaries, and recorded replay trajectories are stored. Sandboxes never receive credentials for the `ArtifactSink`.
 
 ---
 

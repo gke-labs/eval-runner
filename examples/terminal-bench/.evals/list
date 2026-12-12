@@ -98,7 +98,11 @@ find "${checkout_directory}" -maxdepth 1 -mindepth 1 -type d ! -name '.*' -exec 
      [ -f "${task_path}/compose.yml" ]; then
     needs_docker=1
   fi
-  printf '%s\t%s\t%s\n' "${task_name}" "${has_dockerfile}" "${needs_docker}"
+  has_tests=0
+  if [ -d "${task_path}/tests" ]; then
+    has_tests=1
+  fi
+  printf '%s\t%s\t%s\t%s\n' "${task_name}" "${has_dockerfile}" "${needs_docker}" "${has_tests}"
 done | awk -F '\t' -v checkout="${checkout_directory}" -v can_emit_image_build="${can_emit_image_build}" -v context_prefix="${context_prefix}" '
   function json_escape(raw_value,    escaped, index_position, character) {
     escaped = ""
@@ -173,6 +177,7 @@ done | awk -F '\t' -v checkout="${checkout_directory}" -v can_emit_image_build="
     task_name = $1
     has_dockerfile = $2 + 0
     needs_docker = $3 + 0
+    has_tests = $4 + 0
     task_path = checkout "/" task_name
     toml_file = task_path "/task.toml"
     dockerfile = task_path "/environment/Dockerfile"
@@ -275,6 +280,7 @@ done | awk -F '\t' -v checkout="${checkout_directory}" -v can_emit_image_build="
     }
 
     workdir = "/app"
+    explicit_workdir = ""
     if (has_dockerfile) {
       while ((getline line < dockerfile) > 0) {
         sub(/\r$/, "", line)
@@ -283,6 +289,11 @@ done | awk -F '\t' -v checkout="${checkout_directory}" -v can_emit_image_build="
           if (parts[2] != "") {
             workdir = parts[2]
             gsub(/^["'\'']|["'\'']$/, "", workdir)
+            if (substr(workdir, 1, 1) == "/") {
+              explicit_workdir = workdir
+            } else {
+              explicit_workdir = ""
+            }
           }
         }
       }
@@ -307,6 +318,8 @@ done | awk -F '\t' -v checkout="${checkout_directory}" -v can_emit_image_build="
     has_build_timeouts[count] = has_build_timeout
     build_timeouts[count] = build_timeout
     workdirs[count] = workdir
+    explicit_workdirs[count] = explicit_workdir
+    has_tests_list[count] = has_tests
     timeouts[count] = timeout
     cpus_list[count] = cpus
     memory_list[count] = memory
@@ -327,20 +340,29 @@ done | awk -F '\t' -v checkout="${checkout_directory}" -v can_emit_image_build="
       escaped_workdir = json_escape(workdirs[i])
       image_field = format_image_field(images[i], build_contexts[i], has_build_timeouts[i], build_timeouts[i])
       resources_field = format_resources(cpus_list[i], memory_list[i], docker_list[i])
+      verify_paths_field = "[\"examples/terminal-bench\"]"
+      if ((can_emit_image_build + 0) && has_tests_list[i]) {
+        verify_paths_field = sprintf("[\"examples/terminal-bench\", \"%s\"]", json_escape(context_prefix names[i] "/tests"))
+      }
       print "    {"
       printf "      \"id\": \"terminal-bench/%s\",\n", escaped_name
+      if (explicit_workdirs[i] != "") {
+        printf "      \"workdir\": \"%s\",\n", json_escape(explicit_workdirs[i])
+      }
+      printf "      \"repoCheckout\": \"verify-only\",\n"
+      printf "      \"verifyPaths\": %s,\n", verify_paths_field
       printf "      \"spec\": \"terminal-bench/%s\",\n", escaped_name
       printf "      %s,\n", image_field
-      printf "      \"command\": [\"bash\", \"examples/terminal-bench/run-task.sh\", \"%s\", \"verify\", \"%s\"],\n", escaped_name, escaped_workdir
+      printf "      \"command\": [\"bash\", \"/var/lib/eval-runner/repo/examples/terminal-bench/run-task.sh\", \"%s\", \"verify\", \"%s\"],\n", escaped_name, escaped_workdir
       printf "      \"timeoutSeconds\": %d,\n", timeouts[i]
       printf "      \"resources\": %s,\n", resources_field
       print "      \"agent\": {"
-      printf "        \"prepareCommand\": [\"bash\", \"examples/terminal-bench/run-task.sh\", \"%s\", \"prepare\", \"%s\"],\n", escaped_name, escaped_workdir
+      printf "        \"prepareCommand\": [\"bash\", \"/var/lib/eval-runner/repo/examples/terminal-bench/run-task.sh\", \"%s\", \"prepare\", \"%s\"],\n", escaped_name, escaped_workdir
       if (has_agent_timeouts[i]) {
-        printf "        \"instructionPath\": \"/workspace/out/instruction.md\",\n"
+        printf "        \"instructionPath\": \"/out/instruction.md\",\n"
         printf "        \"timeoutSeconds\": %d\n", agent_timeouts[i]
       } else {
-        printf "        \"instructionPath\": \"/workspace/out/instruction.md\"\n"
+        printf "        \"instructionPath\": \"/out/instruction.md\"\n"
       }
       print "      }"
       print "    },"

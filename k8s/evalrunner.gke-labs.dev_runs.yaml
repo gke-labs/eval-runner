@@ -487,14 +487,14 @@ spec:
                   properties:
                     artifacts:
                       description: Artifacts records extra diagnostic logs and artifacts
-                        captured from /workspace/out/logs/ for this eval.
+                        captured from /out/logs/ for this eval.
                       items:
                         description: EvalArtifact records an extra diagnostic log
                           or artifact captured for an eval.
                         properties:
                           name:
                             description: Name is the safe relative filename captured
-                              from /workspace/out/logs/ (for example, litellm.log).
+                              from /out/logs/ (for example, litellm.log).
                             type: string
                           path:
                             description: Path is the artifact store URI or path returned

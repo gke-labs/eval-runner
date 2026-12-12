@@ -835,6 +835,9 @@ func (r *SessionMessageReconciler) newSandboxClient(ctx context.Context, session
 	if tlsConfig := r.pki().ClientTLSConfig(sandbox.Name, sandbox.Namespace); tlsConfig != nil {
 		clientOptions = append(clientOptions, sandboxclient.WithTLSConfig(tlsConfig))
 	}
+	if workspaceRoot := sandboxWorkspaceRootFromPod(&pod); workspaceRoot != "" {
+		clientOptions = append(clientOptions, sandboxclient.WithWorkspaceRoot(workspaceRoot))
+	}
 
 	factory := r.ClientFactory
 	if factory == nil {

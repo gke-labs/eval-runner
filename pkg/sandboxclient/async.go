@@ -23,6 +23,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/gke-labs/eval-runner/pkg/discovery"
 )
 
 // AsyncTaskState describes the lifecycle state of an asynchronous sandbox task.
@@ -51,7 +53,7 @@ type AsyncTaskStatus struct {
 var ErrAsyncTaskAlreadyExists = errors.New("async task already exists")
 
 const (
-	defaultWorkspaceRoot           = "/workspace"
+	defaultWorkspaceRoot           = discovery.SandboxWorkspaceRoot
 	asyncTasksRelativeDirectory    = "out/.sandbox-tasks"
 	asyncTaskAlreadyExistsExitCode = 17
 	killedProcessExitCode          = 137

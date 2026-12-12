@@ -18,6 +18,8 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -29,6 +31,13 @@ import (
 type AsyncStartCall struct {
 	ExecutionID string
 	Config      ProcessConfig
+}
+
+// WriteFileCall records the arguments of a WriteFile call on FakeClient.
+type WriteFileCall struct {
+	Path string
+	Data []byte
+	Mode os.FileMode
 }
 
 // FakeClient is a test fake implementing Client and Factory.
@@ -71,8 +80,10 @@ type FakeClient struct {
 	InspectLog    []byte
 	ManifestBytes []byte
 
-	ReadFileCalls []string
-	ReadFileFn    func(ctx context.Context, path string) ([]byte, error)
+	ReadFileCalls  []string
+	ReadFileFn     func(ctx context.Context, path string) ([]byte, error)
+	WriteFileCalls []WriteFileCall
+	WriteFileFn    func(ctx context.Context, filePath string, data []byte, mode os.FileMode) error
 
 	LastPodIP     string
 	LastAuthToken string
@@ -115,9 +126,9 @@ func (f *FakeClient) NewClient(podIP string, opts ...Option) (Client, error) {
 }
 
 // ReadFile logs the call and delegates to ReadFileFn if set.
-func (f *FakeClient) ReadFile(ctx context.Context, path string) ([]byte, error) {
+func (f *FakeClient) ReadFile(ctx context.Context, filePath string) ([]byte, error) {
 	f.mu.Lock()
-	f.ReadFileCalls = append(f.ReadFileCalls, path)
+	f.ReadFileCalls = append(f.ReadFileCalls, filePath)
 	fn := f.ReadFileFn
 	inspectLog := f.InspectLog
 	manifestBytes := f.ManifestBytes
@@ -126,9 +137,9 @@ func (f *FakeClient) ReadFile(ctx context.Context, path string) ([]byte, error) 
 	f.mu.Unlock()
 
 	if fn != nil {
-		return fn(ctx, path)
+		return fn(ctx, filePath)
 	}
-	if strings.HasSuffix(path, "manifest.json") {
+	if strings.HasSuffix(filePath, "manifest.json") {
 		var data []byte
 		if manifestBytes != nil {
 			data = manifestBytes
@@ -155,6 +166,23 @@ func (f *FakeClient) ReadFile(ctx context.Context, path string) ([]byte, error) 
 		return inspectLog, nil
 	}
 	return nil, nil
+}
+
+// WriteFile records the call and delegates to WriteFileFn if set.
+func (f *FakeClient) WriteFile(ctx context.Context, filePath string, data []byte, mode os.FileMode) error {
+	f.mu.Lock()
+	f.WriteFileCalls = append(f.WriteFileCalls, WriteFileCall{
+		Path: filePath,
+		Data: slices.Clone(data),
+		Mode: mode,
+	})
+	fn := f.WriteFileFn
+	f.mu.Unlock()
+
+	if fn != nil {
+		return fn(ctx, filePath, data, mode)
+	}
+	return nil
 }
 
 // Close increments CloseCalls and delegates to CloseFn if set.

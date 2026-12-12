@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -674,16 +675,19 @@ func TestBuildEvalSandbox_RepoCheckoutInitContainer(t *testing.T) {
 		t.Errorf("Expected second init container image %q, got %q", GitCheckoutImage, checkoutInitContainer.Image)
 	}
 
-	// Assert mount: workspace volume mounted at /workspace
+	// Assert mount: workspace volume mounted at SandboxWorkspaceRoot (not /workspace)
 	foundWorkspaceMount := false
 	for _, volumeMount := range checkoutInitContainer.VolumeMounts {
-		if volumeMount.Name == "workspace" && volumeMount.MountPath == "/workspace" {
+		if volumeMount.MountPath == "/workspace" {
+			t.Errorf("Unexpected mount at /workspace on checkout-repo init container: %+v", volumeMount)
+		}
+		if volumeMount.Name == "workspace" && volumeMount.MountPath == SandboxWorkspaceRoot {
 			foundWorkspaceMount = true
 			break
 		}
 	}
 	if !foundWorkspaceMount {
-		t.Errorf("Expected workspace volume mounted at /workspace, got %+v", checkoutInitContainer.VolumeMounts)
+		t.Errorf("Expected workspace volume mounted at %q, got %+v", SandboxWorkspaceRoot, checkoutInitContainer.VolumeMounts)
 	}
 
 	// Assert security context is unchanged and matches install-sandboxd / pod security context
@@ -2508,7 +2512,7 @@ func TestBuildWorkloadSandbox_Docker(t *testing.T) {
 		},
 	}
 
-	t.Run("standalone docker eval sets DOCKER_* env and /workspace mount without kind coupling", func(t *testing.T) {
+	t.Run("standalone docker eval sets DOCKER_* env and workspace mount without kind coupling", func(t *testing.T) {
 		sandbox := BuildEvalSandbox(run, "compose/multi-container", EvalSandboxConfig{
 			Namespace:              "eval-runner-sandbox",
 			Image:                  "compose-eval:v1",
@@ -2557,12 +2561,25 @@ func TestBuildWorkloadSandbox_Docker(t *testing.T) {
 
 		workspaceMounted := false
 		for _, mount := range podSpec.Containers[1].VolumeMounts {
-			if mount.Name == "workspace" && mount.MountPath == "/workspace" && !mount.ReadOnly {
+			if mount.MountPath == "/workspace" {
+				t.Errorf("dind sidecar must not mount /workspace, got %+v", mount)
+			}
+			if mount.Name == "workspace" && mount.MountPath == SandboxWorkspaceRoot && !mount.ReadOnly {
 				workspaceMounted = true
 			}
 		}
 		if !workspaceMounted {
-			t.Errorf("expected dind sidecar to mount workspace at /workspace, got %+v", podSpec.Containers[1].VolumeMounts)
+			t.Errorf("expected dind sidecar to mount workspace at %q, got %+v", SandboxWorkspaceRoot, podSpec.Containers[1].VolumeMounts)
+		}
+		for _, container := range append(append([]corev1.Container{}, podSpec.InitContainers...), podSpec.Containers...) {
+			for _, mount := range container.VolumeMounts {
+				if mount.MountPath == "/workspace" {
+					t.Errorf("container %q must not mount /workspace, got %+v", container.Name, mount)
+				}
+			}
+		}
+		if !slices.Contains(podSpec.Containers[0].Command, "--root-dir="+SandboxWorkspaceRoot) {
+			t.Errorf("expected eval container command to contain --root-dir=%s, got %v", SandboxWorkspaceRoot, podSpec.Containers[0].Command)
 		}
 	})
 
