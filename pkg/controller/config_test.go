@@ -2355,3 +2355,36 @@ func TestResolve_ImageRegistry(t *testing.T) {
 		}
 	}
 }
+
+func TestResolve_ImageRegistryPushSecret(t *testing.T) {
+	resolved, err := Resolve(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "eval-runner", Name: DefaultConfigMapName},
+		Data:       map[string]string{ConfigMapKeyImageRegistryPushSecret: " registry-push-creds "},
+	}, options.WithoutEnv())
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	if resolved.ImageRegistryPushSecret != "registry-push-creds" {
+		t.Errorf("ImageRegistryPushSecret = %q, want %q", resolved.ImageRegistryPushSecret, "registry-push-creds")
+	}
+
+	disabled, err := Resolve(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "eval-runner", Name: DefaultConfigMapName},
+		Data:       map[string]string{ConfigMapKeyImageRegistryPushSecret: "none"},
+	}, options.WithoutEnv())
+	if err != nil {
+		t.Fatalf("Resolve(none) failed: %v", err)
+	}
+	if disabled.ImageRegistryPushSecret != "" {
+		t.Errorf("ImageRegistryPushSecret = %q, want empty for sentinel", disabled.ImageRegistryPushSecret)
+	}
+
+	for _, bad := range []string{"Invalid_Secret", "has space", "-leading-dash"} {
+		if _, err := Resolve(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "eval-runner", Name: DefaultConfigMapName},
+			Data:       map[string]string{ConfigMapKeyImageRegistryPushSecret: bad},
+		}, options.WithoutEnv()); err == nil {
+			t.Errorf("expected error for invalid imageRegistryPushSecret %q", bad)
+		}
+	}
+}

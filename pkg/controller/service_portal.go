@@ -258,6 +258,11 @@ func (cachingOptions CachingServicePortalOptions) Validate() error {
 type ServicePortalOptions struct {
 	ServicePortalControllerOptions
 	CachingServicePortalOptions
+
+	// imageRegistryPush is a per-policy runtime setting populated only for synthetic
+	// image-build prebuilds targeting an external imageRegistry so the push target
+	// bypasses the read-only ocicache-service-portal and supports custom HTTPS ports.
+	imageRegistryPush string
 }
 
 var _ options.Defaulter = (*ServicePortalOptions)(nil)
@@ -513,6 +518,23 @@ func resourcesRequire(resources []v1alpha1.ManifestResource, resourceType string
 	return false
 }
 
+func imageRegistryPushEgressRules(imageRegistry string) (bypassOCICacheHosts []string, allowHosts []string, customPortRule *portalsv1.EgressRule) {
+	pushHost, pushPort := parseImageRegistryHostPort(imageRegistry)
+	if pushHost == "" {
+		return nil, nil, nil
+	}
+	if pushPort > 0 && pushPort != 443 {
+		return nil, nil, &portalsv1.EgressRule{
+			Https: &portalsv1.HttpsRule{
+				Hostnames: []string{pushHost},
+				Ports:     &portalsv1.Ports{Numbers: []int32{pushPort}},
+			},
+		}
+	}
+	allowHosts, bypassOCICacheHosts = imageRegistryDirectPushHosts(pushHost)
+	return bypassOCICacheHosts, allowHosts, nil
+}
+
 // buildServicePortalEgressPolicy constructs an EgressPolicy proto for the given service portal options,
 // optional Run (for isolated per-repository OCI registry routing), optional model credential rule,
 // and optional leased GCP/GKE sandbox resources.
@@ -530,6 +552,7 @@ func buildServicePortalEgressPolicy(
 	hasGCPAccessToken := gcpProject != ""
 	httpHosts := append([]string(nil), options.AllowedHTTPHosts...)
 	httpsHosts := append([]string(nil), options.AllowedHosts...)
+	bypassOCICacheHosts, pushAllowHosts, imageRegistryRule := imageRegistryPushEgressRules(options.imageRegistryPush)
 
 	var cachingServicePortalRules []*portalsv1.EgressRule
 	for _, cachingServicePortal := range builtInCachingServicePortals {
@@ -561,6 +584,9 @@ func buildServicePortalEgressPolicy(
 					httpsRuleHostnames = filterOutHostname(httpsRuleHostnames, gcpHost)
 				}
 			}
+			for _, bypassHost := range bypassOCICacheHosts {
+				httpsRuleHostnames = filterOutHostname(httpsRuleHostnames, bypassHost)
+			}
 			if len(httpsRuleHostnames) > 0 {
 				for _, hostname := range httpsRuleHostnames {
 					normalizedHostname := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostname)), ".")
@@ -590,6 +616,10 @@ func buildServicePortalEgressPolicy(
 				},
 			},
 		})
+	}
+
+	for _, allowHost := range pushAllowHosts {
+		httpsHosts = appendUniqueHostname(httpsHosts, allowHost)
 	}
 
 	var gcpCredentialRule *portalsv1.EgressRule
@@ -710,7 +740,7 @@ func buildServicePortalEgressPolicy(
 		}
 	}
 
-	if len(httpHosts) == 0 && len(httpsHosts) == 0 && len(cachingServicePortalRules) == 0 && gcpCredentialRule == nil && gkeCredentialRule == nil && credentialRule == nil {
+	if len(httpHosts) == 0 && len(httpsHosts) == 0 && len(cachingServicePortalRules) == 0 && imageRegistryRule == nil && gcpCredentialRule == nil && gkeCredentialRule == nil && credentialRule == nil {
 		return &portalsv1.EgressPolicy{}
 	}
 	var rules []*portalsv1.EgressRule
@@ -729,6 +759,9 @@ func buildServicePortalEgressPolicy(
 		})
 	}
 	rules = append(rules, cachingServicePortalRules...)
+	if imageRegistryRule != nil {
+		rules = append(rules, imageRegistryRule)
+	}
 	if gcpCredentialRule != nil {
 		rules = append(rules, gcpCredentialRule)
 	}
@@ -750,6 +783,19 @@ func isGKELocationWildcardHost(normalizedHost string) bool {
 	}
 	location, ok = strings.CutSuffix(location, ".gke.goog")
 	return ok && location != "" && !strings.ContainsAny(location, ".*")
+}
+
+func appendUniqueHostname(hosts []string, candidate string) []string {
+	normalizedCandidate := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(candidate)), ".")
+	if normalizedCandidate == "" {
+		return hosts
+	}
+	for _, host := range hosts {
+		if strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".") == normalizedCandidate {
+			return hosts
+		}
+	}
+	return append(hosts, normalizedCandidate)
 }
 
 func filterOutHostname(hosts []string, target string) []string {
@@ -964,6 +1010,15 @@ func (r *RunReconciler) prepareServicePortalBinding(
 	return policy, secrets, activeModelCredential, nil
 }
 
+func (r *RunReconciler) servicePortalPolicyForImageBuildPrebuild(run *v1alpha1.Run) *portalsv1.EgressPolicy {
+	r.cfgMu.RLock()
+	servicePortal := r.Config.ServicePortal
+	configuredImageRegistry := strings.TrimSpace(r.Config.ImageRegistry)
+	r.cfgMu.RUnlock()
+	servicePortal.imageRegistryPush = configuredImageRegistry
+	return buildServicePortalEgressPolicy(servicePortal, run, nil, nil)
+}
+
 func (r *RunReconciler) servicePortalPolicyForPrebuild(run *v1alpha1.Run) *portalsv1.EgressPolicy {
 	r.cfgMu.RLock()
 	servicePortal := r.Config.ServicePortal
@@ -978,7 +1033,7 @@ func withConfiguredImageRegistryHost(options ServicePortalOptions, imageRegistry
 		return options
 	}
 	cloned := options
-	cloned.AllowedHosts = append(cloneStringSlice(options.AllowedHosts), host)
+	cloned.AllowedHosts = appendUniqueHostname(cloneStringSlice(options.AllowedHosts), host)
 	return cloned
 }
 

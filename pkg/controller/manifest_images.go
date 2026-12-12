@@ -19,7 +19,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/gke-labs/eval-runner/api/v1alpha1"
@@ -507,44 +509,71 @@ func resolvedManifestImageReference(registry string, run *v1alpha1.Run, imageKey
 	return fmt.Sprintf("%s/eval-images/%s:%s", trimmedRegistry, sanitizedRepository, tag)
 }
 
-func imageRegistryHostname(registry string) string {
+func parseImageRegistryHostPort(registry string) (host string, port int32) {
 	trimmed := strings.TrimSpace(registry)
 	if trimmed == "" {
-		return ""
+		return "", 0
 	}
-	hostPort := trimmed
-	if slashIndex := strings.Index(hostPort, "/"); slashIndex >= 0 {
-		hostPort = hostPort[:slashIndex]
+	parsed, err := url.Parse("https://" + trimmed)
+	if err != nil {
+		return "", 0
 	}
-	hostPort = strings.TrimSpace(hostPort)
-	if hostPort == "" {
-		return ""
+	host = strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	if host == "" {
+		return "", 0
 	}
-	if strings.HasPrefix(hostPort, "[") {
-		if endBracket := strings.Index(hostPort, "]"); endBracket > 1 {
-			return strings.ToLower(hostPort[1:endBracket])
+	if portText := parsed.Port(); portText != "" {
+		parsedPort, parseErr := strconv.Atoi(portText)
+		if parseErr != nil || parsedPort <= 0 || parsedPort > 65535 {
+			return "", 0
 		}
-		return ""
+		port = int32(parsedPort)
 	}
-	if colonIndex := strings.LastIndex(hostPort, ":"); colonIndex > 0 {
-		return strings.ToLower(hostPort[:colonIndex])
-	}
-	return strings.ToLower(hostPort)
+	return host, port
 }
 
-func (r *RunReconciler) resolveImageRegistry(run *v1alpha1.Run) (registry string, isInClusterRepoRegistry bool) {
+func imageRegistryHostname(registry string) string {
+	host, _ := parseImageRegistryHostPort(registry)
+	return host
+}
+
+// imageRegistryDirectPushHosts returns the HTTPS hosts that must be allowed directly
+// (and excluded from the read-only ocicache-service-portal exact-host list) when a
+// synthetic image-build prebuild pushes to host on the default HTTPS port.
+func imageRegistryDirectPushHosts(host string) (allowHosts []string, bypassOCICacheHosts []string) {
+	normalized := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if normalized == "" {
+		return nil, nil
+	}
+	switch normalized {
+	case "docker.io", "index.docker.io":
+		return []string{normalized, "registry-1.docker.io", "auth.docker.io"}, []string{normalized, "registry-1.docker.io"}
+	case "registry-1.docker.io":
+		return []string{"registry-1.docker.io", "auth.docker.io"}, []string{"registry-1.docker.io"}
+	default:
+		return []string{normalized}, []string{normalized}
+	}
+}
+
+func (r *RunReconciler) resolveImageBuildRegistry(run *v1alpha1.Run) (registry string, isInClusterRepoRegistry bool, pushSecret string) {
 	r.cfgMu.RLock()
 	configuredRegistry := strings.TrimRight(strings.TrimSpace(r.Config.ImageRegistry), "/")
+	configuredPushSecret := strings.TrimSpace(r.Config.ImageRegistryPushSecret)
 	servicePortalOptions := r.Config.ServicePortal
 	r.cfgMu.RUnlock()
 
 	if configuredRegistry != "" {
-		return configuredRegistry, false
+		return configuredRegistry, false, configuredPushSecret
 	}
 	if host := servicePortalOptions.RegistryServicePortalHostForRun(run); host != "" {
-		return host, true
+		return host, true, ""
 	}
-	return "", false
+	return "", false, ""
+}
+
+func (r *RunReconciler) resolveImageRegistry(run *v1alpha1.Run) (registry string, isInClusterRepoRegistry bool) {
+	registry, isInClusterRepoRegistry, _ = r.resolveImageBuildRegistry(run)
+	return registry, isInClusterRepoRegistry
 }
 
 func (r *RunReconciler) resolvedBuildReference(run *v1alpha1.Run, catalog *manifestImageCatalog, prebuildName string) string {

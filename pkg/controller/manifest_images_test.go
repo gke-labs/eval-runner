@@ -1147,3 +1147,191 @@ func TestManifestImages_EvalShadowingEvalSetImageBuildsAndOverridingNamedEvalSet
 		t.Errorf("app/override EVAL_IMAGES = %+v, want only {db-mock: %q}", resolvedNamed, wantCustomDBRef)
 	}
 }
+
+func TestManifestImages_ExternalRegistryPushSecretAndIsolation(t *testing.T) {
+	findEnvironmentVariable := func(container corev1.Container, name string) (string, bool) {
+		for _, environmentVariable := range container.Env {
+			if environmentVariable.Name == name {
+				return environmentVariable.Value, true
+			}
+		}
+		return "", false
+	}
+	findVolume := func(podSpec corev1.PodSpec, name string) *corev1.Volume {
+		for index := range podSpec.Volumes {
+			if podSpec.Volumes[index].Name == name {
+				return &podSpec.Volumes[index]
+			}
+		}
+		return nil
+	}
+	hasVolumeMount := func(container corev1.Container, volumeName string) bool {
+		for _, volumeMount := range container.VolumeMounts {
+			if volumeMount.Name == volumeName {
+				return true
+			}
+		}
+		return false
+	}
+
+	scheme := setupScheme(t)
+	now := time.Date(2026, 12, 12, 13, 0, 0, 0, time.UTC)
+	manifest := &v1alpha1.Manifest{
+		Images: []v1alpha1.ManifestImage{
+			{Name: "app-env:v1", ManifestImageBuild: v1alpha1.ManifestImageBuild{Context: "docker/app"}},
+		},
+		Prebuilds: map[string]v1alpha1.ManifestPrebuild{
+			"user-prep": {
+				Image:   "app-env:v1",
+				Command: []string{"./scripts/prep.sh"},
+				Resources: []v1alpha1.ManifestResource{
+					{Type: v1alpha1.ResourceTypeSandbox},
+					{Type: v1alpha1.ResourceTypeDocker},
+				},
+			},
+		},
+		Evals: []v1alpha1.ManifestEval{
+			{
+				ID:        "app/check",
+				Spec:      "app/check",
+				Image:     "app-env:v1",
+				Prebuild:  "user-prep",
+				Command:   []string{"pytest"},
+				Resources: []v1alpha1.ManifestResource{{Type: v1alpha1.ResourceTypeSandbox}},
+			},
+		},
+	}
+
+	run := &v1alpha1.Run{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-push-secret", Namespace: "eval-runner"},
+		Spec: v1alpha1.RunSpec{
+			Repo:  v1alpha1.RepoSpec{URL: "https://github.com/example/app.git", Commit: "commit-secret-1"},
+			Model: "mockllm/model",
+		},
+		Status: v1alpha1.RunStatus{Phase: v1alpha1.RunPhaseRunning},
+	}
+
+	fakeSandboxClient := &sandboxclient.FakeClient{
+		PollAsyncFn: func(_ context.Context, _ string) (*sandboxclient.AsyncTaskStatus, error) {
+			return &sandboxclient.AsyncTaskStatus{State: sandboxclient.AsyncTaskCompleted, ExitCode: 0}, nil
+		},
+	}
+	portalClient := &fakeServicePortalClient{}
+	kubeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(run).WithStatusSubresource(run).Build()
+
+	reconciler := &RunReconciler{
+		Client:              kubeClient,
+		Scheme:              scheme,
+		InstanceID:          "controller-1",
+		SandboxNamespace:    "eval-runner-sandbox",
+		SandboxClient:       fakeSandboxClient,
+		ServicePortalClient: portalClient,
+		ArtifactSink:        artifacts.NewInMemorySink(),
+		Now:                 func() time.Time { return now },
+		Config: ClusterConfig{
+			ImageRegistry:           "ghcr.io/my-org",
+			ImageRegistryPushSecret: "registry-push-creds",
+			ServicePortal: ServicePortalOptions{
+				AllowedHosts:                 DefaultServicePortalAllowedHosts,
+				AllowedHTTPHosts:             DefaultServicePortalAllowedHTTPHosts,
+				OCICacheServicePortalEnabled: true,
+			},
+		},
+	}
+	reconciler.SetCachedManifest(run.Namespace, run.Name, manifest)
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: run.Namespace, Name: run.Name}}
+
+	// Turn 1: synthetic image-build sandbox mounts imageRegistryPushSecret read-only on Container 0 only (not dind).
+	if _, err := reconciler.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("turn 1 error: %v", err)
+	}
+	imagePrebuildName := syntheticImagePrebuildName("app-env:v1")
+	imageSandboxName := discovery.PrebuildSandboxNameForRun(run.Name, imagePrebuildName)
+	var imageSandbox sandboxv1beta1.Sandbox
+	if err := kubeClient.Get(t.Context(), types.NamespacedName{Namespace: "eval-runner-sandbox", Name: imageSandboxName}, &imageSandbox); err != nil {
+		t.Fatalf("get image prebuild sandbox: %v", err)
+	}
+	imagePodSpec := imageSandbox.Spec.PodTemplate.Spec
+	dockerConfigVolume := findVolume(imagePodSpec, discovery.DockerConfigVolumeName)
+	if dockerConfigVolume == nil || dockerConfigVolume.Secret == nil || dockerConfigVolume.Secret.SecretName != "registry-push-creds" {
+		t.Fatalf("expected Secret volume registry-push-creds on synthetic image prebuild, got %+v", dockerConfigVolume)
+	}
+	if len(dockerConfigVolume.Secret.Items) != 1 || dockerConfigVolume.Secret.Items[0].Key != corev1.DockerConfigJsonKey || dockerConfigVolume.Secret.Items[0].Path != "config.json" {
+		t.Fatalf("Secret.Items = %+v, want [%s -> config.json]", dockerConfigVolume.Secret.Items, corev1.DockerConfigJsonKey)
+	}
+	if got, ok := findEnvironmentVariable(imagePodSpec.Containers[0], discovery.DockerConfigEnvironmentVariable); !ok || got != discovery.DockerConfigDirectory {
+		t.Errorf("DOCKER_CONFIG = (%q, %v), want (%q, true)", got, ok, discovery.DockerConfigDirectory)
+	}
+	if !hasVolumeMount(imagePodSpec.Containers[0], discovery.DockerConfigVolumeName) {
+		t.Errorf("expected Container 0 to mount %s", discovery.DockerConfigVolumeName)
+	}
+	if len(imagePodSpec.Containers) < 2 || hasVolumeMount(imagePodSpec.Containers[1], discovery.DockerConfigVolumeName) {
+		t.Errorf("dind sidecar must not mount %s", discovery.DockerConfigVolumeName)
+	}
+
+	// Turn 2: bind & start synthetic image build -> direct HTTPS for ghcr.io (bypassing ocicache), no Service Portal secrets or ReplaceHeaders.
+	createReadySandboxPodWithNode(t, kubeClient, imageSandboxName, "uid-img-secret", "node-1", "10.244.2.1")
+	if _, err := reconciler.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("turn 2 error: %v", err)
+	}
+	var imagePrebuildBinds []recordedServicePortalBind
+	for _, bind := range portalClient.binds {
+		if bind.podUID == "uid-img-secret" {
+			imagePrebuildBinds = append(imagePrebuildBinds, bind)
+		}
+	}
+	if len(imagePrebuildBinds) != 1 {
+		t.Fatalf("expected 1 bind for image build pod, got %d", len(imagePrebuildBinds))
+	}
+	if err := imagePrebuildBinds[0].policy.Validate(); err != nil {
+		t.Fatalf("bound policy invalid: %v", err)
+	}
+	if len(imagePrebuildBinds[0].secrets) != 0 {
+		t.Errorf("expected no Service Portal secrets for image build pod, got %+v", imagePrebuildBinds[0].secrets)
+	}
+	matchedHost := imagePrebuildBinds[0].policy.Match(portalsv1.ProtocolHTTPS, "ghcr.io", 443)
+	if matchedHost == nil || matchedHost.GetHttps().GetEffects() != nil {
+		t.Errorf("expected direct plain HTTPS rule for ghcr.io (no ocicache or ReplaceHeaders), got %v", matchedHost)
+	}
+
+	// Complete synthetic image build -> user-declared prebuild -> eval sandbox; neither receives imageRegistryPushSecret or DOCKER_CONFIG.
+	if _, err := reconciler.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("turn 3 (complete image build) error: %v", err)
+	}
+	if _, err := reconciler.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("turn 4 (create user prebuild) error: %v", err)
+	}
+	userPrebuildName := discovery.PrebuildSandboxNameForRun(run.Name, "user-prep")
+	var userPrebuildSandbox sandboxv1beta1.Sandbox
+	if err := kubeClient.Get(t.Context(), types.NamespacedName{Namespace: "eval-runner-sandbox", Name: userPrebuildName}, &userPrebuildSandbox); err != nil {
+		t.Fatalf("get user prebuild sandbox: %v", err)
+	}
+	if volume := findVolume(userPrebuildSandbox.Spec.PodTemplate.Spec, discovery.DockerConfigVolumeName); volume != nil {
+		t.Fatalf("user-declared prebuild must never mount imageRegistryPushSecret, got %+v", volume)
+	}
+	if _, ok := findEnvironmentVariable(userPrebuildSandbox.Spec.PodTemplate.Spec.Containers[0], discovery.DockerConfigEnvironmentVariable); ok {
+		t.Errorf("user-declared prebuild must never receive DOCKER_CONFIG")
+	}
+
+	createReadySandboxPodWithNode(t, kubeClient, userPrebuildName, "uid-user-prep", "node-1", "10.244.2.2")
+	if _, err := reconciler.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("turn 5 (bind & start user prebuild) error: %v", err)
+	}
+	if _, err := reconciler.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("turn 6 (complete user prebuild) error: %v", err)
+	}
+	if _, err := reconciler.Reconcile(t.Context(), request); err != nil {
+		t.Fatalf("turn 7 (create eval sandbox) error: %v", err)
+	}
+	evalSandboxName := discovery.EvalSandboxNameForRun(run.Name, "app/check")
+	var evalSandbox sandboxv1beta1.Sandbox
+	if err := kubeClient.Get(t.Context(), types.NamespacedName{Namespace: "eval-runner-sandbox", Name: evalSandboxName}, &evalSandbox); err != nil {
+		t.Fatalf("get eval sandbox: %v", err)
+	}
+	if volume := findVolume(evalSandbox.Spec.PodTemplate.Spec, discovery.DockerConfigVolumeName); volume != nil {
+		t.Fatalf("eval sandbox must never mount imageRegistryPushSecret, got %+v", volume)
+	}
+	if _, ok := findEnvironmentVariable(evalSandbox.Spec.PodTemplate.Spec.Containers[0], discovery.DockerConfigEnvironmentVariable); ok {
+		t.Errorf("eval sandbox must never receive DOCKER_CONFIG")
+	}
+}

@@ -302,14 +302,19 @@ func (r *RunReconciler) resolvePrebuildRegistryAndCache(
 	return registryHost, &resolved
 }
 
+type prebuildRegistrySettings struct {
+	host               string
+	buildKitCacheScope *buildkitcache.Scope
+	dockerConfigSecret string
+}
+
 func (r *RunReconciler) buildPrebuildSandbox(
 	run *v1alpha1.Run,
 	prebuildName string,
 	manifestPrebuild v1alpha1.ManifestPrebuild,
 	sandboxName string,
 	authToken string,
-	registryHost string,
-	buildKitCacheScope *buildkitcache.Scope,
+	registry prebuildRegistrySettings,
 ) *sandboxv1beta1.Sandbox {
 	var dockerLimits corev1.ResourceList
 	requiresDocker := resourcesRequire(manifestPrebuild.Resources, v1alpha1.ResourceTypeDocker)
@@ -334,8 +339,9 @@ func (r *RunReconciler) buildPrebuildSandbox(
 		KindCluster:            requiresKindCluster,
 		Limits:                 discovery.PrebuildResourceLimits(manifestPrebuild),
 		ServicePortalIntercept: r.ServicePortalClient != nil,
-		ImageRegistry:          registryHost,
-		BuildKitCache:          buildKitCacheScope,
+		ImageRegistry:          registry.host,
+		BuildKitCache:          registry.buildKitCacheScope,
+		DockerConfigSecret:     registry.dockerConfigSecret,
 	})
 }
 
@@ -669,17 +675,16 @@ func (r *RunReconciler) reconcilePendingPrebuild(
 	requiresKindCluster := prebuildRequiresKindCluster(manifestPrebuild)
 	hasDockerDaemon := requiresDocker || requiresKindCluster
 
-	var registryHost string
-	var buildKitCacheScope *buildkitcache.Scope
+	var registrySettings prebuildRegistrySettings
 	needsInClusterRegistry := false
 	if isSyntheticImage {
-		registryHost, needsInClusterRegistry = r.resolveImageRegistry(run)
-		if resolved := buildkitcache.ResolveScope(registryHost, run, prebuildStatus.Name); resolved.IsEnabled() {
-			buildKitCacheScope = &resolved
+		registrySettings.host, needsInClusterRegistry, registrySettings.dockerConfigSecret = r.resolveImageBuildRegistry(run)
+		if resolved := buildkitcache.ResolveScope(registrySettings.host, run, prebuildStatus.Name); resolved.IsEnabled() {
+			registrySettings.buildKitCacheScope = &resolved
 		}
 	} else {
-		registryHost, buildKitCacheScope = r.resolvePrebuildRegistryAndCache(run, prebuildStatus.Name, hasDockerDaemon)
-		needsInClusterRegistry = registryHost != ""
+		registrySettings.host, registrySettings.buildKitCacheScope = r.resolvePrebuildRegistryAndCache(run, prebuildStatus.Name, hasDockerDaemon)
+		needsInClusterRegistry = registrySettings.host != ""
 	}
 	if needsInClusterRegistry {
 		registryReady, err := r.ensureRepoRegistry(ctx, run)
@@ -720,7 +725,7 @@ func (r *RunReconciler) reconcilePendingPrebuild(
 		})
 	}
 
-	if (requiresKindCluster && r.ServicePortalClient != nil) || (hasDockerDaemon && buildKitCacheScope != nil) {
+	if (requiresKindCluster && r.ServicePortalClient != nil) || (hasDockerDaemon && registrySettings.buildKitCacheScope != nil) {
 		if err := r.ensureKindBootstrapConfigMap(ctx); err != nil {
 			logger.Error(err, "Failed to ensure kind bootstrap configmap")
 			r.cleanupPrebuildAuthToken(ctx, run.Namespace, run.Name, prebuildStatus.Name, sandboxKey)
@@ -733,7 +738,7 @@ func (r *RunReconciler) reconcilePendingPrebuild(
 		}
 	}
 
-	desiredSandbox := r.buildPrebuildSandbox(run, prebuildStatus.Name, manifestPrebuild, sandboxName, authToken, registryHost, buildKitCacheScope)
+	desiredSandbox := r.buildPrebuildSandbox(run, prebuildStatus.Name, manifestPrebuild, sandboxName, authToken, registrySettings)
 	if err := r.Create(ctx, desiredSandbox); err != nil && !apierrors.IsAlreadyExists(err) {
 		logger.Error(err, "Failed to create prebuild sandbox", "sandbox", desiredSandbox.Name)
 		r.cleanupPrebuildAuthToken(ctx, run.Namespace, run.Name, prebuildStatus.Name, sandboxKey)
@@ -886,6 +891,11 @@ func (r *RunReconciler) reconcileRunningPrebuild(
 		return failPrebuild(fmt.Sprintf("prebuild sandbox finished unexpectedly: %s", finishedCondition.Message), sandboxPointer)
 	}
 
+	manifestPrebuild, isSyntheticImage, specErr := r.resolvePrebuildSpec(run, manifest, prebuildStatus.Name)
+	if specErr != nil {
+		return failPrebuild(specErr.Error(), sandboxPointer)
+	}
+
 	// 4. Bind service portal egress policy once the pod has been scheduled to a node,
 	// and verify pre-bound policies remain present while the pod is still starting up.
 	if r.ServicePortalClient != nil {
@@ -904,7 +914,11 @@ func (r *RunReconciler) reconcileRunningPrebuild(
 				return outcome
 			}
 			bindContext, bindCancel := r.stepContext(ctx, run.Status.ExecutionDeadline, r.servicePortalBindTimeout())
-			bindErr := r.bindServicePortalPolicy(bindContext, string(pod.UID), r.servicePortalPolicyForPrebuild(run), nil, nil)
+			policy := r.servicePortalPolicyForPrebuild(run)
+			if isSyntheticImage {
+				policy = r.servicePortalPolicyForImageBuildPrebuild(run)
+			}
+			bindErr := r.bindServicePortalPolicy(bindContext, string(pod.UID), policy, nil, nil)
 			bindCancel()
 			if bindErr != nil {
 				logger.Error(bindErr, "Failed to bind service portal policy for prebuild pod; will retry", "podUID", pod.UID)
@@ -920,11 +934,6 @@ func (r *RunReconciler) reconcileRunningPrebuild(
 	if (!sandboxReady && !isPodReady(&pod)) || pod.Status.PodIP == "" {
 		outcome.result.waitingForPod = true
 		return withBoundUpdate()
-	}
-
-	manifestPrebuild, _, specErr := r.resolvePrebuildSpec(run, manifest, prebuildStatus.Name)
-	if specErr != nil {
-		return failPrebuild(specErr.Error(), sandboxPointer)
 	}
 
 	// 6. Execute / poll async prebuild command.

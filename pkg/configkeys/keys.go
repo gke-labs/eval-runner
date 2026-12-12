@@ -69,6 +69,10 @@ const (
 	// ConfigMapKeyImageRegistry is the ConfigMap key for the container image registry host (or host/prefix)
 	// used to push and pull container images declared in Manifest.Images.
 	ConfigMapKeyImageRegistry = "imageRegistry"
+	// ConfigMapKeyImageRegistryPushSecret is the ConfigMap key for the optional kubernetes.io/dockerconfigjson
+	// Secret name in the sandbox namespace mounted read-only into synthetic image-build prebuild sandboxes
+	// for authenticated pushes to imageRegistry.
+	ConfigMapKeyImageRegistryPushSecret = "imageRegistryPushSecret"
 	// ConfigMapKeyEvalGracePeriod is the ConfigMap key for eval sandbox cache grace period.
 	ConfigMapKeyEvalGracePeriod = "evalGracePeriod"
 	// ConfigMapKeyGitHubTokenSecret is the ConfigMap key for GitHub token Secret name.

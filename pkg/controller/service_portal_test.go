@@ -1841,3 +1841,78 @@ func TestPrepareServicePortalBinding_ModelCacheBackendURLPerRunToken(t *testing.
 		}
 	})
 }
+
+func TestBuildServicePortalEgressPolicy_ImageRegistryPush(t *testing.T) {
+	const wantOCICacheBackend = "http://ocicache-service-portal.eval-runner-service-portals.svc:8080"
+	baseOptions := ServicePortalOptions{
+		AllowedHosts:                 DefaultServicePortalAllowedHosts,
+		AllowedHTTPHosts:             DefaultServicePortalAllowedHTTPHosts,
+		OCICacheServicePortalEnabled: true,
+	}
+
+	testCases := []struct {
+		name               string
+		imageRegistry      string
+		wantDirectHosts    []string
+		wantCachedHosts    []string
+		wantCustomPortHost string
+		wantCustomPort     int32
+	}{
+		{
+			name:            "Artifact Registry pushes directly while keeping ocicache for other pkg.dev hosts",
+			imageRegistry:   "us-central1-docker.pkg.dev/my-proj/eval-images",
+			wantDirectHosts: []string{"us-central1-docker.pkg.dev"},
+			wantCachedHosts: []string{"europe-west1-docker.pkg.dev", "ghcr.io"},
+		},
+		{
+			name:            "gcr.io bypasses ocicache without policy tie",
+			imageRegistry:   "gcr.io/my-proj/eval-images",
+			wantDirectHosts: []string{"gcr.io"},
+			wantCachedHosts: []string{"ghcr.io"},
+		},
+		{
+			name:            "docker.io allows direct registry-1.docker.io and auth.docker.io bypassing ocicache",
+			imageRegistry:   "docker.io/my-org",
+			wantDirectHosts: []string{"docker.io", "registry-1.docker.io", "auth.docker.io"},
+			wantCachedHosts: []string{"ghcr.io"},
+		},
+		{
+			name:               "custom port registry creates explicit port HTTPS rule",
+			imageRegistry:      "registry.internal.example:5000/eval-images",
+			wantCustomPortHost: "registry.internal.example",
+			wantCustomPort:     5000,
+			wantCachedHosts:    []string{"ghcr.io"},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			options := baseOptions
+			options.imageRegistryPush = testCase.imageRegistry
+			policy := buildServicePortalEgressPolicy(options, nil, nil, nil)
+			if err := policy.Validate(); err != nil {
+				t.Fatalf("policy.Validate() failed: %v", err)
+			}
+			for _, directHost := range testCase.wantDirectHosts {
+				matched := policy.Match(portalsv1.ProtocolHTTPS, directHost, 443)
+				if matched == nil || matched.GetHttps().GetEffects() != nil {
+					t.Errorf("expected direct plain HTTPS rule for %s, got %v", directHost, matched)
+				}
+			}
+			for _, cachedHost := range testCase.wantCachedHosts {
+				matched := policy.Match(portalsv1.ProtocolHTTPS, cachedHost, 443)
+				if matched == nil || matched.GetHttps().GetEffects().GetBackendUrl() != wantOCICacheBackend {
+					t.Errorf("expected %s to use ocicache-service-portal, got %v", cachedHost, matched)
+				}
+			}
+			if testCase.wantCustomPortHost != "" {
+				if matched := policy.Match(portalsv1.ProtocolHTTPS, testCase.wantCustomPortHost, testCase.wantCustomPort); matched == nil {
+					t.Errorf("expected %s:%d to match", testCase.wantCustomPortHost, testCase.wantCustomPort)
+				}
+				if matched := policy.Match(portalsv1.ProtocolHTTPS, testCase.wantCustomPortHost, 443); matched != nil {
+					t.Errorf("expected %s:443 not to match custom-port rule, got %v", testCase.wantCustomPortHost, matched)
+				}
+			}
+		})
+	}
+}

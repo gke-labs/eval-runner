@@ -119,6 +119,15 @@ if [ -n "${EVAL_BUILDKIT_CACHE_REPO:-}" ]; then
   fi
 fi
 
+if [ -n "${DOCKER_CONFIG:-}" ] && [ -f "${DOCKER_CONFIG}/config.json" ] && [ ! -w "$DOCKER_CONFIG" ]; then
+  writable_docker_config=$(mktemp -d)
+  chmod 0700 "$writable_docker_config"
+  trap 'rm -rf "$writable_docker_config"' EXIT
+  cp "${DOCKER_CONFIG}/config.json" "${writable_docker_config}/config.json"
+  chmod 0600 "${writable_docker_config}/config.json"
+  export DOCKER_CONFIG="$writable_docker_config"
+fi
+
 docker buildx build "$@" -t "$target_image" --push -- "$context_real"
 `
 

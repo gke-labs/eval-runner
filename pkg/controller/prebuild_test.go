@@ -792,7 +792,10 @@ func TestBuildPrebuildSandbox_RegistryServicePortal(t *testing.T) {
 		wantHost := registryportal.ServiceHost("example_kube-agents", "custom-service-portals")
 		sandboxName := discovery.PrebuildSandboxNameForRun(run.Name, "kind-images")
 		registryHost, buildKitCacheScope := reconciler.resolvePrebuildRegistryAndCache(run, "kind-images", true)
-		sandbox := reconciler.buildPrebuildSandbox(run, "kind-images", prebuild, sandboxName, "token-prebuild-registry", registryHost, buildKitCacheScope)
+		sandbox := reconciler.buildPrebuildSandbox(run, "kind-images", prebuild, sandboxName, "token-prebuild-registry", prebuildRegistrySettings{
+			host:               registryHost,
+			buildKitCacheScope: buildKitCacheScope,
+		})
 
 		podSpec := sandbox.Spec.PodTemplate.Spec
 		if len(podSpec.Containers) != 2 {
@@ -823,7 +826,10 @@ func TestBuildPrebuildSandbox_RegistryServicePortal(t *testing.T) {
 
 		sandboxName := discovery.PrebuildSandboxNameForRun(run.Name, "kind-images")
 		registryHost, buildKitCacheScope := reconciler.resolvePrebuildRegistryAndCache(run, "kind-images", true)
-		sandbox := reconciler.buildPrebuildSandbox(run, "kind-images", prebuild, sandboxName, "token-prebuild-no-registry", registryHost, buildKitCacheScope)
+		sandbox := reconciler.buildPrebuildSandbox(run, "kind-images", prebuild, sandboxName, "token-prebuild-no-registry", prebuildRegistrySettings{
+			host:               registryHost,
+			buildKitCacheScope: buildKitCacheScope,
+		})
 
 		for _, environmentVariable := range sandbox.Spec.PodTemplate.Spec.Containers[0].Env {
 			if environmentVariable.Name == discovery.EvalImageRegistryEnvironmentVariable {
@@ -959,7 +965,10 @@ func TestPrebuild_BuildKitCacheReconcilesKindBootstrapAndScoping(t *testing.T) {
 		Spec: v1alpha1.RunSpec{Repo: v1alpha1.RepoSpec{URL: "https://github.com/contributor/kube-agents.git", Commit: "def5678901234"}},
 	}
 	forkRegistryHost, forkCacheScope := reconciler.resolvePrebuildRegistryAndCache(forkPRRun, "kind-images", true)
-	forkSandbox := reconciler.buildPrebuildSandbox(forkPRRun, "kind-images", prebuild, "sb-fork", "tok-1", forkRegistryHost, forkCacheScope)
+	forkSandbox := reconciler.buildPrebuildSandbox(forkPRRun, "kind-images", prebuild, "sb-fork", "tok-1", prebuildRegistrySettings{
+		host:               forkRegistryHost,
+		buildKitCacheScope: forkCacheScope,
+	})
 
 	envLookup := func(sandbox *sandboxv1beta1.Sandbox, name string) string {
 		for _, envVar := range sandbox.Spec.PodTemplate.Spec.Containers[0].Env {

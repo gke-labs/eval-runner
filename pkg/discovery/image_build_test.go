@@ -449,4 +449,64 @@ exit 0
 			}
 		})
 	}
+
+	// 4. Read-only DOCKER_CONFIG directory is copied to a private writable directory so docker buildx
+	// can read config.json and write buildx state without failing on read-only mounts, and cleaned up on exit.
+	t.Run("read-only DOCKER_CONFIG copied to writable temp dir", func(t *testing.T) {
+		readOnlyConfigDir := t.TempDir()
+		wantConfigJSON := "{\"auths\":{\"us-central1-docker.pkg.dev\":{\"auth\":\"dGVzdDp0b2tlbg==\"}}}\n"
+		if err := os.WriteFile(filepath.Join(readOnlyConfigDir, "config.json"), []byte(wantConfigJSON), 0444); err != nil {
+			t.Fatalf("write config.json: %v", err)
+		}
+		if err := os.Chmod(readOnlyConfigDir, 0555); err != nil {
+			t.Fatalf("chmod read-only dir: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(readOnlyConfigDir, 0755)
+		})
+
+		dockerInspectDir := t.TempDir()
+		dockerConfigStateLog := filepath.Join(dockerInspectDir, "docker-config.log")
+		inspectStubDocker := `#!/bin/sh
+if [ "$1" = "buildx" ]; then
+  printf 'dir=%s\n' "$DOCKER_CONFIG" > "$STUB_DOCKER_CONFIG_LOG"
+  touch "$DOCKER_CONFIG/buildx-write-check" || exit 1
+  cat "$DOCKER_CONFIG/config.json" >> "$STUB_DOCKER_CONFIG_LOG"
+fi
+exit 0
+`
+		if err := os.WriteFile(filepath.Join(dockerInspectDir, "docker"), []byte(inspectStubDocker), 0755); err != nil {
+			t.Fatalf("write inspect stub docker: %v", err)
+		}
+
+		argv := BuildImageBuildCommand(buildSpec, targetImage)
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"PATH="+dockerInspectDir+":"+os.Getenv("PATH"),
+			"DOCKER_CONFIG="+readOnlyConfigDir,
+			"STUB_DOCKER_CONFIG_LOG="+dockerConfigStateLog,
+		)
+		commandOutput, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("build script with read-only DOCKER_CONFIG failed: %v (output=%s)", err, string(commandOutput))
+		}
+		stateBytes, err := os.ReadFile(dockerConfigStateLog)
+		if err != nil {
+			t.Fatalf("read docker-config log: %v", err)
+		}
+		stateText := string(stateBytes)
+		if !strings.Contains(stateText, wantConfigJSON) {
+			t.Errorf("expected copied config.json %q in %q", wantConfigJSON, stateText)
+		}
+		firstLine, _, _ := strings.Cut(stateText, "\n")
+		effectiveDir := strings.TrimPrefix(firstLine, "dir=")
+		// Note: when running as root (UID 0), POSIX [ -w dir ] may remain true even on 0555 directories;
+		// when effectiveDir differs from readOnlyConfigDir, assert cleanup happened on exit.
+		if effectiveDir != readOnlyConfigDir {
+			if _, statErr := os.Stat(effectiveDir); !os.IsNotExist(statErr) {
+				t.Errorf("expected temporary DOCKER_CONFIG dir %q to be removed on exit, stat err=%v", effectiveDir, statErr)
+			}
+		}
+	})
 }

@@ -77,6 +77,7 @@ const (
 	ConfigMapKeyModelSecret                       = configkeys.ConfigMapKeyModelSecret
 	ConfigMapKeySandboxdImage                     = configkeys.ConfigMapKeySandboxdImage
 	ConfigMapKeyImageRegistry                     = configkeys.ConfigMapKeyImageRegistry
+	ConfigMapKeyImageRegistryPushSecret           = configkeys.ConfigMapKeyImageRegistryPushSecret
 	ConfigMapKeyEvalGracePeriod                   = configkeys.ConfigMapKeyEvalGracePeriod
 	ConfigMapKeyPollProgressInterval              = configkeys.ConfigMapKeyPollProgressInterval
 	ConfigMapKeyGitHubTokenSecret                 = configkeys.ConfigMapKeyGitHubTokenSecret
@@ -132,6 +133,7 @@ var KnownConfigMapKeys = map[string]struct{}{
 	ConfigMapKeyModelSecret:                       {},
 	ConfigMapKeySandboxdImage:                     {},
 	ConfigMapKeyImageRegistry:                     {},
+	ConfigMapKeyImageRegistryPushSecret:           {},
 	ConfigMapKeyEvalGracePeriod:                   {},
 	ConfigMapKeyPollProgressInterval:              {},
 	ConfigMapKeyGitHubTokenSecret:                 {},
@@ -320,6 +322,7 @@ type ClusterConfig struct {
 	PollProgressInterval       time.Duration        `desc:"Interval between eval progress polling attempts (minimum 1s)"`
 	SandboxdImage              string               `desc:"Container image used for sandboxd init container"`
 	ImageRegistry              string               `desc:"Container image registry host (or host/prefix) for pushing and pulling built manifest images"`
+	ImageRegistryPushSecret    string               `desc:"Optional kubernetes.io/dockerconfigjson Secret name in the sandbox namespace mounted into synthetic image-build prebuild sandboxes for authenticated pushes to imageRegistry"`
 	EvalGracePeriod            time.Duration        `desc:"Grace period before failing a Running eval whose sandbox is missing"`
 	ComparisonTTL              time.Duration        `options:"-"`
 	AffinityMode               string               `desc:"Changed-file eval affinity mode (order or prune)"`
@@ -439,6 +442,12 @@ func (controllerOptions *Options) NormalizeAndValidate() error {
 			if char < 0x20 || char == 0x7f {
 				return fmt.Errorf("invalid %s %q: must not contain control characters", ConfigMapKeyImageRegistry, controllerOptions.ImageRegistry)
 			}
+		}
+	}
+	controllerOptions.ImageRegistryPushSecret = normalizeDisableableString(controllerOptions.ImageRegistryPushSecret)
+	if controllerOptions.ImageRegistryPushSecret != "" {
+		if errs := validation.IsDNS1123Subdomain(controllerOptions.ImageRegistryPushSecret); len(errs) > 0 {
+			return fmt.Errorf("invalid %s %q: %s", ConfigMapKeyImageRegistryPushSecret, controllerOptions.ImageRegistryPushSecret, strings.Join(errs, ", "))
 		}
 	}
 	controllerOptions.AffinityMode = strings.ToLower(strings.TrimSpace(controllerOptions.AffinityMode))
@@ -875,6 +884,8 @@ func LogEffectiveClusterSettings(logger logr.Logger, resolved ClusterConfig) {
 		"maxParallelKindSandboxes", resolved.MaxParallelKindSandboxes,
 		"pollProgressInterval", resolved.PollProgressInterval,
 		"sandboxdImage", resolved.SandboxdImage,
+		"imageRegistry", resolved.ImageRegistry,
+		"imageRegistryPushSecret", resolved.ImageRegistryPushSecret,
 		"evalGracePeriod", resolved.EvalGracePeriod,
 		"sandboxEgressHosts", strings.Join(resolved.SandboxEgressHosts, ","),
 		"gcpProjectParentFolderID", resolved.GCPProjectParentFolderID,

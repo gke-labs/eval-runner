@@ -198,6 +198,18 @@ const (
 	// GKEAccessTokenPlaceholder is the non-secret Bearer token written into the sandbox kubeconfig;
 	// the service portal replaces it on egress with a short-lived impersonated OAuth2 access token.
 	GKEAccessTokenPlaceholder = "service-portal-placeholder"
+
+	// DockerConfigVolumeName is the volume name holding Docker config.json mounted read-only
+	// into synthetic image-build prebuild sandboxes for authenticated registry pushes.
+	DockerConfigVolumeName = "docker-config"
+
+	// DockerConfigDirectory is the read-only mount directory for Docker config.json inside
+	// synthetic image-build prebuild sandboxes.
+	DockerConfigDirectory = "/var/run/eval-runner/docker-config"
+
+	// DockerConfigEnvironmentVariable is the Docker CLI environment variable selecting the
+	// directory containing config.json.
+	DockerConfigEnvironmentVariable = "DOCKER_CONFIG"
 )
 
 // PlaceholderModelCredentialEnvironmentVariables is the table of model credential environment
@@ -455,6 +467,7 @@ type EvalSandboxConfig struct {
 	ImageRegistry          string
 	ResolvedImages         map[string]string
 	BuildKitCache          *buildkitcache.Scope
+	DockerConfigSecret     string
 }
 
 // BuildEvalSandbox constructs the Sandbox CR for executing an eval for a Run.
@@ -784,6 +797,12 @@ fi
 		})
 	}
 
+	hasDocker := cfg.Docker || cfg.KindCluster
+	var dockerConfigSecret string
+	if role == RolePrebuild && hasDocker {
+		dockerConfigSecret = strings.TrimSpace(cfg.DockerConfigSecret)
+	}
+
 	if cfg.GKECluster != nil && strings.TrimSpace(cfg.GKECluster.Endpoint) != "" {
 		clusterName := strings.TrimSpace(cfg.GKECluster.Name)
 		if clusterName == "" {
@@ -812,10 +831,15 @@ fi
 	if cfg.ServicePortalIntercept {
 		evalEnvironmentVariables = append(evalEnvironmentVariables, ServicePortalCAEnvironmentVariables()...)
 	}
-	hasDocker := cfg.Docker || cfg.KindCluster
 	buildKitCacheEnabled := hasDocker && cfg.BuildKitCache != nil && cfg.BuildKitCache.IsEnabled()
 	if hasDocker {
 		evalEnvironmentVariables = append(evalEnvironmentVariables, DockerInDockerEnvironmentVariables()...)
+		if dockerConfigSecret != "" {
+			evalEnvironmentVariables = append(evalEnvironmentVariables, corev1.EnvVar{
+				Name:  DockerConfigEnvironmentVariable,
+				Value: DockerConfigDirectory,
+			})
+		}
 		if buildKitCacheEnabled {
 			evalEnvironmentVariables = append(evalEnvironmentVariables, cfg.BuildKitCache.EnvironmentVariables()...)
 		}
@@ -1013,6 +1037,34 @@ fi
 				Name: GKEKubeconfigVolumeName,
 				VolumeSource: corev1.VolumeSource{
 					EmptyDir: &corev1.EmptyDirVolumeSource{},
+				},
+			},
+		)
+	}
+	if dockerConfigSecret != "" {
+		sandbox.Spec.PodTemplate.Spec.Containers[0].VolumeMounts = append(
+			sandbox.Spec.PodTemplate.Spec.Containers[0].VolumeMounts,
+			corev1.VolumeMount{
+				Name:      DockerConfigVolumeName,
+				MountPath: DockerConfigDirectory,
+				ReadOnly:  true,
+			},
+		)
+		sandbox.Spec.PodTemplate.Spec.Volumes = append(
+			sandbox.Spec.PodTemplate.Spec.Volumes,
+			corev1.Volume{
+				Name: DockerConfigVolumeName,
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName: dockerConfigSecret,
+						Items: []corev1.KeyToPath{
+							{
+								Key:  corev1.DockerConfigJsonKey,
+								Path: "config.json",
+								Mode: ptr.To(int32(0400)),
+							},
+						},
+					},
 				},
 			},
 		)
