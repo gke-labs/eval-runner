@@ -177,6 +177,51 @@ run_cmd() {
   "$@"
 }
 
+wait_for_crd_established() {
+  local crd="$1"
+  local timeout_seconds="${2:-60}"
+
+  echo "    $ kubectl wait --for=condition=Established ${crd} --timeout=${timeout_seconds}s"
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    return 0
+  fi
+
+  local deadline=$(( $(date +%s) + timeout_seconds ))
+  local output=""
+  local exit_code=0
+
+  while true; do
+    local now
+    now="$(date +%s)"
+    local remaining_seconds=$(( deadline - now ))
+    if [[ "${remaining_seconds}" -lt 1 ]]; then
+      remaining_seconds=1
+    fi
+
+    output=""
+    exit_code=0
+    output="$(kubectl wait --for=condition=Established "${crd}" "--timeout=${remaining_seconds}s" 2>&1)" || exit_code=$?
+    if [[ "${exit_code}" -eq 0 ]]; then
+      if [[ -n "${output}" ]]; then
+        printf '%s\n' "${output}"
+      fi
+      return 0
+    fi
+
+    # Newly applied CRDs can transiently expose null .status.conditions before
+    # kube-apiserver populates them, causing kubectl wait to abort immediately.
+    if [[ "${output}" == *".status.conditions accessor error: <nil>"* || "${output}" == *".status accessor error: <nil>"* ]] && [[ "$(date +%s)" -lt "${deadline}" ]]; then
+      sleep 1
+      continue
+    fi
+
+    if [[ -n "${output}" ]]; then
+      printf '%s\n' "${output}" >&2
+    fi
+    return "${exit_code}"
+  done
+}
+
 wait_for_effective_settings() {
   local bucket="$1"
   local since_time="$2"
@@ -256,15 +301,15 @@ run_cmd kubectl apply -f "${REPO_ROOT}/k8s/00-namespaces.yaml"
 step "Installing agent-sandbox (${AGENT_SANDBOX_VERSION})"
 AGENT_SANDBOX_URL="https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/sandbox.yaml"
 run_cmd kubectl apply -f "${AGENT_SANDBOX_URL}"
-run_cmd kubectl wait --for=condition=Established crd/sandboxes.agents.x-k8s.io --timeout=60s
+wait_for_crd_established crd/sandboxes.agents.x-k8s.io 60
 run_cmd kubectl -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout=120s
 
 GATEWAY_API_URL="https://github.com/kubernetes-sigs/gateway-api/releases/download/${GATEWAY_API_VERSION}/standard-install.yaml"
 if [[ "${DRY_RUN}" == "true" ]] || ! kubectl get crd httproutes.gateway.networking.k8s.io >/dev/null 2>&1; then
   step "Installing Gateway API CRDs (${GATEWAY_API_VERSION})"
   run_cmd kubectl apply -f "${GATEWAY_API_URL}"
-  run_cmd kubectl wait --for=condition=Established crd/httproutes.gateway.networking.k8s.io --timeout=60s
-  run_cmd kubectl wait --for=condition=Established crd/referencegrants.gateway.networking.k8s.io --timeout=60s
+  wait_for_crd_established crd/httproutes.gateway.networking.k8s.io 60
+  wait_for_crd_established crd/referencegrants.gateway.networking.k8s.io 60
 fi
 
 # Step 3: Sandboxd image
