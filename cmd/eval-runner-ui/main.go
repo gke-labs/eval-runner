@@ -39,11 +39,11 @@ import (
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
 var scheme = runtime.NewScheme()
@@ -243,10 +243,7 @@ func main() {
 		log.Fatalf("unable to bind UI flags: %v", err)
 	}
 	flag.BoolVar(&showVersion, "version", false, "Print version information and exit")
-	zapOptions := zap.Options{
-		Development: true,
-	}
-	zapOptions.BindFlags(flag.CommandLine)
+	klog.InitFlags(flag.CommandLine)
 	flag.Parse()
 
 	if showVersion {
@@ -254,7 +251,8 @@ func main() {
 		os.Exit(0)
 	}
 
-	ctrllog.SetLogger(zap.New(zap.UseFlagOptions(&zapOptions)))
+	defer klog.Flush()
+	ctrllog.SetLogger(klog.NewKlogr())
 
 	log.Printf("starting eval-runner-ui %s on %s (namespace %s)", version.String(), listenAddr, namespace)
 

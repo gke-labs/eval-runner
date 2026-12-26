@@ -49,10 +49,14 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/klog/v2/textlogger"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
+
+func newTestLogger(buffer *bytes.Buffer) logr.Logger {
+	return textlogger.NewLogger(textlogger.NewConfig(textlogger.Output(buffer)))
+}
 
 func TestNewManagerOptions(t *testing.T) {
 	tests := []struct {
@@ -103,7 +107,7 @@ func TestNewManagerOptions(t *testing.T) {
 
 func TestRetryStartup_SuccessFirstAttempt(t *testing.T) {
 	var logBuf bytes.Buffer
-	logger := zap.New(zap.WriteTo(&logBuf), zap.UseDevMode(true))
+	logger := newTestLogger(&logBuf)
 
 	testBackoff := wait.Backoff{
 		Duration: time.Millisecond,
@@ -146,7 +150,7 @@ func TestRetryStartup_PodLookupRetryThenSuccess(t *testing.T) {
 	})
 
 	var logBuf bytes.Buffer
-	logger := zap.New(zap.WriteTo(&logBuf), zap.UseDevMode(true))
+	logger := newTestLogger(&logBuf)
 
 	testBackoff := wait.Backoff{
 		Duration: time.Millisecond,
@@ -177,7 +181,7 @@ func TestRetryStartup_PodLookupRetryThenSuccess(t *testing.T) {
 	if !strings.Contains(logOutput, "connection refused") {
 		t.Errorf("expected connection refused in log output, got: %s", logOutput)
 	}
-	if !strings.Contains(logOutput, `"attempt": 1`) || !strings.Contains(logOutput, `"attempt": 2`) || !strings.Contains(logOutput, `"attempt": 3`) {
+	if !strings.Contains(logOutput, "attempt=1") || !strings.Contains(logOutput, "attempt=2") || !strings.Contains(logOutput, "attempt=3") {
 		t.Errorf("expected attempt numbers in log output, got: %s", logOutput)
 	}
 	retryCount := strings.Count(logOutput, "unable to get controller pod; retrying")
@@ -226,7 +230,7 @@ func TestRetryStartup_ConfigLoadRetryThenSuccess(t *testing.T) {
 	}
 
 	var logBuf bytes.Buffer
-	logger := zap.New(zap.WriteTo(&logBuf), zap.UseDevMode(true))
+	logger := newTestLogger(&logBuf)
 
 	testBackoff := wait.Backoff{
 		Duration: time.Millisecond,
@@ -263,7 +267,7 @@ func TestRetryStartup_ConfigLoadRetryThenSuccess(t *testing.T) {
 	if !strings.Contains(logOutput, "connection refused") {
 		t.Errorf("expected connection refused in log output, got: %s", logOutput)
 	}
-	if !strings.Contains(logOutput, `"attempt": 1`) || !strings.Contains(logOutput, `"attempt": 2`) || !strings.Contains(logOutput, `"attempt": 3`) {
+	if !strings.Contains(logOutput, "attempt=1") || !strings.Contains(logOutput, "attempt=2") || !strings.Contains(logOutput, "attempt=3") {
 		t.Errorf("expected attempt numbers in log output, got: %s", logOutput)
 	}
 	retryCount := strings.Count(logOutput, "unable to load cluster configuration; retrying")
@@ -277,7 +281,7 @@ func TestRetryStartup_ExhaustedRetries(t *testing.T) {
 	expectedErr := fmt.Errorf("dial tcp 10.1.0.1:443: connect: connection refused")
 
 	var logBuf bytes.Buffer
-	logger := zap.New(zap.WriteTo(&logBuf), zap.UseDevMode(true))
+	logger := newTestLogger(&logBuf)
 
 	testBackoff := wait.Backoff{
 		Duration: time.Millisecond,
@@ -304,7 +308,7 @@ func TestRetryStartup_ExhaustedRetries(t *testing.T) {
 	if retryCount != 3 {
 		t.Errorf("expected 3 retry logs, got %d in: %s", retryCount, logOutput)
 	}
-	if !strings.Contains(logOutput, `"attempt": 1`) || !strings.Contains(logOutput, `"attempt": 2`) || !strings.Contains(logOutput, `"attempt": 3`) {
+	if !strings.Contains(logOutput, "attempt=1") || !strings.Contains(logOutput, "attempt=2") || !strings.Contains(logOutput, "attempt=3") {
 		t.Errorf("expected attempt numbers in log output, got: %s", logOutput)
 	}
 }
@@ -313,9 +317,6 @@ func TestRetryStartup_ContextCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // canceled before execution
 
-	var logBuf bytes.Buffer
-	logger := zap.New(zap.WriteTo(&logBuf), zap.UseDevMode(true))
-
 	testBackoff := wait.Backoff{
 		Duration: time.Millisecond,
 		Factor:   1.0,
@@ -323,7 +324,7 @@ func TestRetryStartup_ContextCanceled(t *testing.T) {
 	}
 
 	calls := 0
-	err := retryStartup(ctx, testBackoff, logger, "test operation", func(attemptCtx context.Context) error {
+	err := retryStartup(ctx, testBackoff, logr.Discard(), "test operation", func(attemptCtx context.Context) error {
 		calls++
 		return fmt.Errorf("should not run")
 	})
@@ -339,7 +340,6 @@ func TestRetryStartup_ContextCanceled(t *testing.T) {
 }
 
 func TestRetryStartup_AttemptTimeout(t *testing.T) {
-	logger := zap.New(zap.UseDevMode(true))
 	testBackoff := wait.Backoff{
 		Duration: time.Millisecond,
 		Steps:    1,
@@ -347,7 +347,7 @@ func TestRetryStartup_AttemptTimeout(t *testing.T) {
 
 	var deadlineSet bool
 	var timeoutRemaining time.Duration
-	err := retryStartup(t.Context(), testBackoff, logger, "test operation", func(attemptCtx context.Context) error {
+	err := retryStartup(t.Context(), testBackoff, logr.Discard(), "test operation", func(attemptCtx context.Context) error {
 		deadline, ok := attemptCtx.Deadline()
 		if ok {
 			deadlineSet = true
@@ -367,10 +367,9 @@ func TestRetryStartup_AttemptTimeout(t *testing.T) {
 }
 
 func TestRetryStartup_NilFn(t *testing.T) {
-	logger := zap.New(zap.UseDevMode(true))
 	testBackoff := wait.Backoff{Steps: 1}
 
-	err := retryStartup(t.Context(), testBackoff, logger, "test operation", nil)
+	err := retryStartup(t.Context(), testBackoff, logr.Discard(), "test operation", nil)
 	if err == nil {
 		t.Fatalf("expected error for nil fn, got nil")
 	}
@@ -426,7 +425,7 @@ func writeTestCACertificateFile(t *testing.T, directory string) string {
 
 func TestNewServicePortalClient_Disabled(t *testing.T) {
 	var logBuffer bytes.Buffer
-	logger := zap.New(zap.WriteTo(&logBuffer), zap.UseDevMode(true))
+	logger := newTestLogger(&logBuffer)
 
 	servicePortalClient, closeServicePortalClient, err := newServicePortalClient(controller.ServicePortalOptions{}, logger)
 	if err != nil {
@@ -460,7 +459,7 @@ func TestNewServicePortalClient_Enabled(t *testing.T) {
 	}
 
 	var logBuffer bytes.Buffer
-	logger := zap.New(zap.WriteTo(&logBuffer), zap.UseDevMode(true))
+	logger := newTestLogger(&logBuffer)
 
 	servicePortalClient, closeServicePortalClient, err := newServicePortalClient(controller.ServicePortalOptions{
 		ControllerAddress: "127.0.0.1:8443",
@@ -489,14 +488,11 @@ func TestNewServicePortalClient_Enabled(t *testing.T) {
 }
 
 func TestNewServicePortalClient_InvalidOptions(t *testing.T) {
-	var logBuffer bytes.Buffer
-	logger := zap.New(zap.WriteTo(&logBuffer), zap.UseDevMode(true))
-
 	servicePortalClient, closeServicePortalClient, err := newServicePortalClient(controller.ServicePortalOptions{
 		ControllerAddress: "127.0.0.1:8443",
 		ControllerCAFile:  "/nonexistent/ca.crt",
 		TokenFile:         "/nonexistent/token",
-	}, logger)
+	}, logr.Discard())
 	if err == nil {
 		t.Fatalf("expected error for nonexistent CA file, got nil")
 	}

@@ -192,7 +192,7 @@ func TestRegistryPullProxyEndToEnd(t *testing.T) {
 	reloaded := false
 	for time.Now().Before(reloadDeadline) {
 		logs, logErr := exec.Command("kubectl", "logs", "-n", "eval-runner", "deployment/eval-runner-controller", "--tail=80").CombinedOutput()
-		if logErr == nil && strings.Contains(string(logs), `"registryServicePortalEnabled": true`) {
+		if logErr == nil && strings.Contains(string(logs), "registryServicePortalEnabled=true") {
 			reloaded = true
 			break
 		}

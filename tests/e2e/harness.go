@@ -240,7 +240,7 @@ stringData:
 
 	// Assert controller startup logs report stamped 40-hex VCS revision rather than 'devel'
 	controllerLogs := h.runCmd("kubectl", "logs", "--namespace", "eval-runner", "deployment/eval-runner-controller")
-	reVersion := regexp.MustCompile(`"version": "[0-9a-f]{40}(-dirty)?"`)
+	reVersion := regexp.MustCompile(`version="[0-9a-f]{40}(-dirty)?"`)
 	if !reVersion.MatchString(controllerLogs) {
 		h.t.Fatalf("expected controller logs to report stamped 40-hex VCS revision, got:\n%s", controllerLogs)
 	}
