@@ -301,22 +301,65 @@ func canSupersedePrebuild(candidate *v1alpha1.Run) bool {
 		candidate.Status.Phase == v1alpha1.RunPhaseCompleted
 }
 
+// AnnotationRegressionConfirmHead records the head commit SHA (C_new) that
+// triggered a prior-commit (C_old) regression confirmation Run.
+const AnnotationRegressionConfirmHead = "evalrunner.gke-labs.dev/regression-confirm-head"
+
+func regressionConfirmHead(run *v1alpha1.Run) string {
+	if run == nil || run.Annotations == nil {
+		return ""
+	}
+	return strings.TrimSpace(run.Annotations[AnnotationRegressionConfirmHead])
+}
+
+func isPriorRegressionConfirmRun(run *v1alpha1.Run) bool {
+	return regressionConfirmHead(run) != ""
+}
+
 // matchingNewerBranchBaselineRuns returns strictly newer tracked-branch baseline
 // Runs for the same (repository, branch) across all models; prebuilds are shared
 // across models by input hash, while eval draining filters further by model.
+// Prior-commit regression confirmation Runs never supersede other commits, and
+// are exempted from candidates at or older than their confirmed head commit so
+// C_new cannot drain C_old's confirmation Run while a strictly newer commit
+// C_newer still drains it and cancels obsolete prebuilds.
 func matchingNewerBranchBaselineRuns(run *v1alpha1.Run, runs []v1alpha1.Run) []*v1alpha1.Run {
 	branch, repoRef := run.Labels[consumer.LabelBranch], resolveRunRepoRef(run)
 	if repoRef.IsZero() {
 		return nil
 	}
+	confirmHead := regressionConfirmHead(run)
+	var confirmHeadRun *v1alpha1.Run
+	if confirmHead != "" {
+		for i := range runs {
+			candidate := &runs[i]
+			if !isTrackedBranchBaselineRun(candidate) || isPriorRegressionConfirmRun(candidate) ||
+				candidate.Labels[consumer.LabelBranch] != branch || !repoRef.Equal(resolveRunRepoRef(candidate)) ||
+				pooling.RunCommitSHA(candidate) != confirmHead {
+				continue
+			}
+			if confirmHeadRun == nil || candidate.CreationTimestamp.Before(&confirmHeadRun.CreationTimestamp) {
+				confirmHeadRun = candidate
+			}
+		}
+	}
+	referenceRun := run
+	if confirmHeadRun != nil {
+		referenceRun = confirmHeadRun
+	}
+	runCommit := pooling.RunCommitSHA(run)
 	var newerRuns []*v1alpha1.Run
 	for i := range runs {
 		candidate := &runs[i]
+		candidateCommit := pooling.RunCommitSHA(candidate)
 		if (candidate.Name == run.Name && candidate.Namespace == run.Namespace) ||
 			!isTrackedBranchBaselineRun(candidate) ||
+			isPriorRegressionConfirmRun(candidate) ||
 			candidate.Labels[consumer.LabelBranch] != branch ||
 			!repoRef.Equal(resolveRunRepoRef(candidate)) ||
-			!isStrictlyNewerCommit(candidate, run) {
+			candidateCommit == runCommit ||
+			(confirmHead != "" && candidateCommit == confirmHead) ||
+			!isStrictlyNewerCommit(candidate, referenceRun) {
 			continue
 		}
 		newerRuns = append(newerRuns, candidate)

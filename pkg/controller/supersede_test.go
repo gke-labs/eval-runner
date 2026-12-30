@@ -541,3 +541,55 @@ func TestSelectOrphanedPRBaselineDecision(t *testing.T) {
 		t.Fatalf("evaluateRunSupersession(manualNoTargetRepo) = (%+v, %v), want supersedeNone", decision, err)
 	}
 }
+
+func TestRegressionConfirmationSupersession(t *testing.T) {
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	tMid, t1, t2 := t0.Add(2*time.Minute), t0.Add(5*time.Minute), t0.Add(10*time.Minute)
+	oldSHA := "1111111111111111111111111111111111111111"
+	midSHA := "1515151515151515151515151515151515151515"
+	newSHA := "2222222222222222222222222222222222222222"
+	newerSHA := "3333333333333333333333333333333333333333"
+	emptyManifest := &v1alpha1.Manifest{}
+
+	confirmOld := withPrebuildState(testBranchRun("base-old-2", oldSHA, t0, v1alpha1.RunPhaseRunning), v1alpha1.PrebuildPhaseRunning, map[string]string{"img": "hash-1"})
+	confirmOld.Labels[consumer.LabelTopUp] = "2"
+	confirmOld.Annotations[AnnotationRegressionConfirmHead] = newSHA
+
+	baseMid := testBranchRun("base-mid", midSHA, tMid, v1alpha1.RunPhaseCompleted)
+	baseNew := withPrebuildState(testBranchRun("base-new", newSHA, t1, v1alpha1.RunPhaseRunning, v1alpha1.EvalStatus{ID: "e1", Phase: v1alpha1.EvalPhaseRunning}), v1alpha1.PrebuildPhasePending, map[string]string{"img": "hash-2"})
+	confirmNew := testBranchRun("base-new-2", newSHA, t1, v1alpha1.RunPhaseRunning)
+	confirmNew.Labels[consumer.LabelTopUp] = "2"
+	baseNewer := withPrebuildState(testBranchRun("base-newer", newerSHA, t2, v1alpha1.RunPhaseRunning, v1alpha1.EvalStatus{ID: "e1", Phase: v1alpha1.EvalPhaseRunning}), v1alpha1.PrebuildPhasePending, map[string]string{"img": "hash-3"})
+
+	// C_new (and intermediate C_mid) must not drain C_old's confirmation Run or cancel its prebuilds.
+	newer := matchingNewerBranchBaselineRuns(&confirmOld, []v1alpha1.Run{confirmOld, baseMid, baseNew})
+	if got := selectSupersedeDecision(&confirmOld, filterRunsByModel(newer, confirmOld.Spec.Model), nil, func(*v1alpha1.Run) *v1alpha1.Manifest { return emptyManifest }); got.state != supersedeNone {
+		t.Fatalf("confirmOld vs C_new/C_mid state = %v, want supersedeNone", got.state)
+	}
+	if prebuilds := selectSupersededPrebuilds(&confirmOld, newer, nil); len(prebuilds) != 0 {
+		t.Fatalf("confirmOld prebuilds vs C_new = %v, want empty", prebuilds)
+	}
+
+	// Strictly newer C_newer drains both C_old's stale confirmation Run (and cancels its prebuilds) and C_new's confirmation Run.
+	newer = matchingNewerBranchBaselineRuns(&confirmOld, []v1alpha1.Run{confirmOld, baseNew, baseNewer})
+	if got := selectSupersedeDecision(&confirmOld, filterRunsByModel(newer, confirmOld.Spec.Model), nil, func(*v1alpha1.Run) *v1alpha1.Manifest { return emptyManifest }); got.state != supersedeDrain || got.supersedingRun != "base-newer" {
+		t.Fatalf("confirmOld vs C_newer = %+v, want supersedeDrain by base-newer", got)
+	}
+	if prebuilds := selectSupersededPrebuilds(&confirmOld, newer, nil); !maps.Equal(prebuilds, map[string]string{"img": "base-newer"}) {
+		t.Fatalf("confirmOld prebuilds vs C_newer = %v, want {img: base-newer}", prebuilds)
+	}
+	newerForHead := matchingNewerBranchBaselineRuns(&confirmNew, []v1alpha1.Run{confirmNew, baseNewer})
+	if got := selectSupersedeDecision(&confirmNew, filterRunsByModel(newerForHead, confirmNew.Spec.Model), nil, func(*v1alpha1.Run) *v1alpha1.Manifest { return emptyManifest }); got.state != supersedeDrain || got.supersedingRun != "base-newer" {
+		t.Fatalf("confirmNew vs C_newer = %+v, want supersedeDrain by base-newer", got)
+	}
+
+	// Equal-second commit timestamp tie: newer C_old confirmation Run must never supersede C_new.
+	tieNew := testBranchRun("base-new-tie", newSHA, t1, v1alpha1.RunPhaseRunning)
+	tieNew.CreationTimestamp = metav1.NewTime(t1.Add(time.Second))
+	tieConfirmOld := testBranchRun("base-old-tie-2", oldSHA, t1, v1alpha1.RunPhaseRunning, v1alpha1.EvalStatus{ID: "e1", Phase: v1alpha1.EvalPhaseRunning})
+	tieConfirmOld.CreationTimestamp = metav1.NewTime(t1.Add(5 * time.Minute))
+	tieConfirmOld.Annotations[AnnotationRegressionConfirmHead] = newSHA
+	if got := matchingNewerBranchBaselineRuns(&tieNew, []v1alpha1.Run{tieNew, tieConfirmOld}); len(got) != 0 {
+		t.Fatalf("expected C_old confirmation run not to supersede C_new on equal commit timestamp, got %+v", got)
+	}
+}

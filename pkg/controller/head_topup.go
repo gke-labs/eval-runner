@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -274,13 +275,9 @@ func (r *HeadTopUpRunner) RunTopUpPass(ctx context.Context) ([]*v1alpha1.Run, er
 
 		// Stop only if the last two runs at this commit failed and contributed zero scored samples.
 		sortedCommitRuns := sortRunsDescending(commitRuns)
-		if len(sortedCommitRuns) >= 2 {
-			r0, r1 := sortedCommitRuns[0], sortedCommitRuns[1]
-			if r0.Status.Phase == v1alpha1.RunPhaseFailed && r1.Status.Phase == v1alpha1.RunPhaseFailed &&
-				runScoredSamples(r0) == 0 && runScoredSamples(r1) == 0 {
-				r.logger.Info("skipping head top-up: latest run failed at commit", "commit", headCommit, "branch", target.branch, "run", r0.Name)
-				continue
-			}
+		if hasConsecutiveZeroSampleFailures(sortedCommitRuns) {
+			r.logger.Info("skipping head top-up: latest run failed at commit", "commit", headCommit, "branch", target.branch, "run", sortedCommitRuns[0].Name)
+			continue
 		}
 
 		var candidateRuns []*v1alpha1.Run
@@ -305,10 +302,17 @@ func (r *HeadTopUpRunner) RunTopUpPass(ctx context.Context) ([]*v1alpha1.Run, er
 			targetCIHalfWidth = DefaultHeadTargetCIHalfWidth
 		}
 
-		// Stop Condition C (fast path): USD budget already reached.
-		if cfg.DefaultBudgetUSD != nil && *cfg.DefaultBudgetUSD > 0 && pool.TotalCostUSD >= *cfg.DefaultBudgetUSD {
+		// Stop Condition C (fast path): USD budget already reached (including prior-commit confirmation Runs for this head).
+		spentUSD := pool.TotalCostUSD
+		for _, run := range matchedRuns {
+			if pooling.RunCommitSHA(run) != headCommit && regressionConfirmHead(run) == headCommit &&
+				run.Status.CostUSD != nil && *run.Status.CostUSD > 0 {
+				spentUSD += *run.Status.CostUSD
+			}
+		}
+		if cfg.DefaultBudgetUSD != nil && *cfg.DefaultBudgetUSD > 0 && spentUSD >= *cfg.DefaultBudgetUSD {
 			r.logger.V(1).Info("skipping head top-up: budget reached",
-				"commit", headCommit, "branch", target.branch, "spent", pool.TotalCostUSD, "budget", *cfg.DefaultBudgetUSD)
+				"commit", headCommit, "branch", target.branch, "spent", spentUSD, "budget", *cfg.DefaultBudgetUSD)
 			continue
 		}
 
@@ -318,32 +322,18 @@ func (r *HeadTopUpRunner) RunTopUpPass(ctx context.Context) ([]*v1alpha1.Run, er
 			continue
 		}
 
-		nextIndex, nextRunName := findNextRunName(seedRun, existingRunNames)
+		_, nextRunName := findNextRunName(seedRun, existingRunNames)
 
 		batchSize := cfg.DefaultBatchSize
 		if batchSize <= 0 {
 			batchSize = 8
 		}
 
-		model := seedRun.Spec.Model
-		if model == "" {
-			model = cfg.Model.DefaultModel
-		}
-		cohort := seedRun.Spec.Cohort
-		if cohort == "" {
-			cohort = cfg.DefaultCohort
-		}
-		if cohort == "" {
-			cohort = "default"
-		}
-
-		// Select regression-confirmation evals first, then positive-ROI evals via pkg/scheduler
-		// when a manifest is available, or fall back to sample-cap / target-CI / EvalSubset heuristics.
-		selectedTasks, evalSubset, selectedBatchSize, skipReason := r.resolveTopUpSelection(ctx, topUpSelectionInput{
+		model := cmp.Or(seedRun.Spec.Model, cfg.Model.DefaultModel)
+		selectionInput := topUpSelectionInput{
 			cfg:               cfg,
 			target:            target,
 			model:             model,
-			round:             nextIndex,
 			batchSize:         batchSize,
 			targetCIHalfWidth: targetCIHalfWidth,
 			nextRunName:       nextRunName,
@@ -354,95 +344,124 @@ func (r *HeadTopUpRunner) RunTopUpPass(ctx context.Context) ([]*v1alpha1.Run, er
 			commitRuns:        sortedCommitRuns,
 			seedRun:           seedRun,
 			cappedEvals:       cappedEvalsForPool(pool, cfg.HeadMaxSamplesPerEval),
-		})
-		if skipReason != "" {
-			r.logger.V(1).Info("skipping head top-up: "+skipReason,
-				"commit", headCommit, "branch", target.branch, "targetCIHalfWidth", targetCIHalfWidth, "cap", cfg.HeadMaxSamplesPerEval)
-			continue
 		}
+		manifest := r.loadManifestForRuns(ctx, sortedCommitRuns)
 
-		// Stop Condition C (projected): USD budget would be exceeded by the next Run.
-		if cfg.DefaultBudgetUSD != nil && *cfg.DefaultBudgetUSD > 0 && pool.TotalCostUSD > 0 {
-			budgetLimit := *cfg.DefaultBudgetUSD
-			avgCostPerSample := pool.TotalCostUSD / float64(pool.TotalSamples)
-			numTasks := max(len(pool.SamplesPerEval), 1)
-			if len(selectedTasks) > 0 {
-				numTasks = len(selectedTasks)
-			} else if evalSubset != nil && evalSubset.MaxEvals != nil && *evalSubset.MaxEvals > 0 {
-				numTasks = min(numTasks, *evalSubset.MaxEvals)
+		type runBatch struct {
+			commit, confirmHead string
+			runs                []*v1alpha1.Run
+			seed                *v1alpha1.Run
+			pool, fallbackPool  *pooling.CommitObservationPool
+			evals               []string
+			evalSubset          *v1alpha1.EvalSubsetSpec
+			batchSize           int
+		}
+		var batches []runBatch
+		if plan := planRegressionConfirmation(selectionInput, manifest, runsBySHA); len(plan.headEvals) > 0 || len(plan.priorEvals) > 0 {
+			if len(plan.headEvals) > 0 {
+				batches = append(batches, runBatch{
+					commit: headCommit, runs: candidateRuns, seed: seedRun, pool: pool,
+					evals: plan.headEvals, batchSize: plan.headBatchSize,
+				})
 			}
-			projected := pool.TotalCostUSD + float64(selectedBatchSize*numTasks)*avgCostPerSample
-			if projected > budgetLimit {
-				r.logger.V(1).Info("skipping head top-up: projected cost exceeds budget",
-					"commit", headCommit, "branch", target.branch, "projected", projected, "budget", budgetLimit)
+			if len(plan.priorEvals) > 0 {
+				batches = append(batches, runBatch{
+					commit: plan.priorCommit, confirmHead: headCommit, runs: plan.priorRuns, seed: findSeedRun(plan.priorRuns),
+					pool: plan.priorPool, fallbackPool: pool, evals: plan.priorEvals, batchSize: plan.priorBatchSize,
+				})
+			}
+		} else {
+			selectedTasks, evalSubset, skipReason := r.resolveTopUpSelection(ctx, selectionInput, manifest)
+			if skipReason != "" {
+				r.logger.V(1).Info("skipping head top-up: "+skipReason,
+					"commit", headCommit, "branch", target.branch, "targetCIHalfWidth", targetCIHalfWidth, "cap", cfg.HeadMaxSamplesPerEval)
 				continue
 			}
+			batches = append(batches, runBatch{
+				commit: headCommit, runs: candidateRuns, seed: seedRun, pool: pool,
+				evals: selectedTasks, evalSubset: evalSubset, batchSize: batchSize,
+			})
 		}
 
-		var progressRuns []*v1alpha1.Run
-		for _, run := range candidateRuns {
-			if run.Status.Phase == v1alpha1.RunPhaseCompleted || runScoredSamples(run) > 0 {
-				progressRuns = append(progressRuns, run)
-			}
-		}
-
-		previousRun := findLatestCompletedRun(progressRuns)
-		nextSampleRange := determineNextSampleRange(previousRun, selectedBatchSize)
-
-		labels := make(map[string]string)
-		for k, v := range seedRun.Labels {
-			labels[k] = v
-		}
-		labels[consumer.LabelTopUp] = strconv.Itoa(nextIndex)
-
-		annotations := make(map[string]string)
-		for k, v := range seedRun.Annotations {
-			annotations[k] = v
-		}
-
-		newRun := &v1alpha1.Run{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:        nextRunName,
-				Namespace:   r.namespace,
-				Labels:      labels,
-				Annotations: annotations,
-			},
-			Spec: v1alpha1.RunSpec{
-				Repo:        seedRun.Spec.Repo,
-				Model:       model,
-				Cohort:      cohort,
-				Evals:       selectedTasks,
-				EvalSubset:  evalSubset,
-				SampleRange: nextSampleRange,
-			},
-		}
-
-		if err := r.client.Create(ctx, newRun); err != nil {
-			if apierrors.IsAlreadyExists(err) {
+		for _, batch := range batches {
+			if batch.seed == nil {
 				continue
 			}
-			return created, fmt.Errorf("failed to create top-up run %s: %w", nextRunName, err)
-		}
+			var projectedDelta float64
+			if cfg.DefaultBudgetUSD != nil && *cfg.DefaultBudgetUSD > 0 {
+				if averageCostPerSample := cmp.Or(poolAverageCostPerSample(batch.pool), poolAverageCostPerSample(batch.fallbackPool)); averageCostPerSample > 0 {
+					numTasks := max(len(batch.pool.SamplesPerEval), 1)
+					if len(batch.evals) > 0 {
+						numTasks = len(batch.evals)
+					} else if batch.evalSubset != nil && batch.evalSubset.MaxEvals != nil && *batch.evalSubset.MaxEvals > 0 {
+						numTasks = min(numTasks, *batch.evalSubset.MaxEvals)
+					}
+					projectedDelta = float64(batch.batchSize*numTasks) * averageCostPerSample
+					if spentUSD+projectedDelta > *cfg.DefaultBudgetUSD {
+						r.logger.V(1).Info("skipping head top-up: projected cost exceeds budget",
+							"commit", batch.commit, "branch", target.branch, "projected", spentUSD+projectedDelta, "budget", *cfg.DefaultBudgetUSD)
+						continue
+					}
+				}
+			}
 
-		existingRunNames[nextRunName] = true
-		created = append(created, newRun)
-		evalSubsetMaxEvals := 0
-		if evalSubset != nil && evalSubset.MaxEvals != nil {
-			evalSubsetMaxEvals = *evalSubset.MaxEvals
+			nextIndex, runName := findNextRunName(batch.seed, existingRunNames)
+			batchModel := cmp.Or(batch.seed.Spec.Model, cfg.Model.DefaultModel)
+			cohort := cmp.Or(batch.seed.Spec.Cohort, cfg.DefaultCohort, "default")
+			var progressRuns []*v1alpha1.Run
+			for _, run := range batch.runs {
+				if run.Status.Phase == v1alpha1.RunPhaseCompleted || (run.Status.Phase == v1alpha1.RunPhaseFailed && runScoredSamples(run) > 0) {
+					progressRuns = append(progressRuns, run)
+				}
+			}
+			nextSampleRange := determineNextSampleRange(findLatestCompletedRun(progressRuns), batch.batchSize)
+
+			labels := maps.Clone(batch.seed.Labels)
+			if labels == nil {
+				labels = make(map[string]string, 1)
+			}
+			labels[consumer.LabelTopUp] = strconv.Itoa(nextIndex)
+			annotations := maps.Clone(batch.seed.Annotations)
+			if batch.confirmHead != "" {
+				if annotations == nil {
+					annotations = make(map[string]string, 1)
+				}
+				annotations[AnnotationRegressionConfirmHead] = batch.confirmHead
+			} else {
+				delete(annotations, AnnotationRegressionConfirmHead)
+			}
+
+			newRun := &v1alpha1.Run{
+				ObjectMeta: metav1.ObjectMeta{Name: runName, Namespace: r.namespace, Labels: labels, Annotations: annotations},
+				Spec: v1alpha1.RunSpec{
+					Repo: batch.seed.Spec.Repo, Model: batchModel, Cohort: cohort,
+					Evals: batch.evals, EvalSubset: batch.evalSubset, SampleRange: nextSampleRange,
+				},
+			}
+			if err := r.client.Create(ctx, newRun); err != nil {
+				if apierrors.IsAlreadyExists(err) {
+					continue
+				}
+				return created, fmt.Errorf("failed to create top-up run %s: %w", runName, err)
+			}
+
+			existingRunNames[runName] = true
+			spentUSD += projectedDelta
+			created = append(created, newRun)
+			r.logger.Info("created head top-up run", "name", runName, "commit", batch.commit, "branch", target.branch,
+				"model", batchModel, "topUp", nextIndex, "confirmHead", batch.confirmHead,
+				"sampleRange", fmt.Sprintf("%d..%d", nextSampleRange.Start, nextSampleRange.End), "selectedTasks", len(batch.evals))
 		}
-		r.logger.Info("created head top-up run",
-			"name", nextRunName,
-			"commit", headCommit,
-			"branch", target.branch,
-			"model", model,
-			"topUp", nextIndex,
-			"sampleRange", fmt.Sprintf("%d..%d", nextSampleRange.Start, nextSampleRange.End),
-			"selectedTasks", len(selectedTasks),
-			"evalSubsetMaxEvals", evalSubsetMaxEvals,
-		)
 	}
 
 	return created, nil
+}
+
+func poolAverageCostPerSample(pool *pooling.CommitObservationPool) float64 {
+	if pool == nil || pool.TotalCostUSD <= 0 || pool.TotalSamples <= 0 {
+		return 0
+	}
+	return pool.TotalCostUSD / float64(pool.TotalSamples)
 }
 
 // defaultAutoTopUpMinSuiteSize is the minimum discovered suite size before HeadTopUpRunner
@@ -463,7 +482,6 @@ type topUpSelectionInput struct {
 	cfg               ClusterConfig
 	target            repoBranchTarget
 	model             string
-	round             int
 	batchSize         int
 	targetCIHalfWidth float64
 	nextRunName       string
@@ -599,20 +617,47 @@ func posteriorRegressionProbability(headCounts, priorCounts []stats.EvalCounts, 
 	return stats.NormalCDF((priorMean - headMean) / standardError)
 }
 
-func selectRegressionConfirmationEvals(input topUpSelectionInput, manifest *v1alpha1.Manifest) ([]string, int) {
-	if input.pool == nil {
-		return nil, 0
+type regressionConfirmPlan struct {
+	headEvals, priorEvals         []string
+	headBatchSize, priorBatchSize int
+	priorCommit                   string
+	priorPool                     *pooling.CommitObservationPool
+	priorRuns                     []*v1alpha1.Run
+}
+
+func hasConsecutiveZeroSampleFailures(sortedRuns []*v1alpha1.Run) bool {
+	if len(sortedRuns) < 2 {
+		return false
 	}
-	var priorPool *pooling.CommitObservationPool
+	first, second := sortedRuns[0], sortedRuns[1]
+	return first.Status.Phase == v1alpha1.RunPhaseFailed && second.Status.Phase == v1alpha1.RunPhaseFailed &&
+		runScoredSamples(first) == 0 && runScoredSamples(second) == 0
+}
+
+func isCommitEligibleForScheduling(runs []*v1alpha1.Run) bool {
+	if len(runs) == 0 || hasInFlightRun(runs) || hasConsecutiveZeroSampleFailures(sortRunsDescending(runs)) {
+		return false
+	}
+	seed := findSeedRun(runs)
+	return seed != nil && seed.Spec.Repo.URL != ""
+}
+
+func planRegressionConfirmation(input topUpSelectionInput, manifest *v1alpha1.Manifest, runsBySHA map[string][]*v1alpha1.Run) regressionConfirmPlan {
+	if input.pool == nil {
+		return regressionConfirmPlan{}
+	}
+	var priorCommit priorCommitPool
 	for _, commit := range recentPriorCommits(input.matchedRuns, input.headCommit) {
 		if commit.pool != nil && commit.pool.TotalSamples > 0 {
-			priorPool = commit.pool
+			priorCommit = commit
 			break
 		}
 	}
-	if priorPool == nil {
-		return nil, 0
+	if priorCommit.pool == nil {
+		return regressionConfirmPlan{}
 	}
+	priorRuns := runsBySHA[priorCommit.sha]
+	priorEligible := isCommitEligibleForScheduling(priorRuns)
 
 	confirmationCap := defaultRegressionConfirmMaxSamplesPerEval
 	if input.cfg.HeadMaxSamplesPerEval > 0 {
@@ -624,12 +669,15 @@ func selectRegressionConfirmationEvals(input topUpSelectionInput, manifest *v1al
 		id                    string
 		regressionProbability float64
 		delta                 float64
+		needsHead, needsPrior bool
 	}
 	var suspected []suspectedEval
 	for evalID, headCounts := range input.pool.EvalCounts {
-		priorCounts := priorPool.EvalCounts[evalID]
-		headSamples, priorSamples := input.pool.SamplesPerEval[evalID], priorPool.SamplesPerEval[evalID]
-		if len(priorCounts) == 0 || headSamples <= 0 || priorSamples <= 0 || headSamples >= confirmationCap ||
+		priorCounts := priorCommit.pool.EvalCounts[evalID]
+		headSamples, priorSamples := input.pool.SamplesPerEval[evalID], priorCommit.pool.SamplesPerEval[evalID]
+		needsHead := headSamples < confirmationCap
+		canSamplePrior := priorEligible && priorSamples < confirmationCap
+		if len(priorCounts) == 0 || headSamples <= 0 || priorSamples <= 0 || (!needsHead && !canSamplePrior) ||
 			expectedFail[evalID] || (len(input.seedRun.Spec.Evals) > 0 && !slices.Contains(input.seedRun.Spec.Evals, evalID)) {
 			continue
 		}
@@ -642,56 +690,66 @@ func selectRegressionConfirmationEvals(input topUpSelectionInput, manifest *v1al
 			continue
 		}
 		regressionProbability := posteriorRegressionProbability(headCounts, priorCounts, headSamples, priorSamples)
-		if regressionProbability >= suspectedRegressionMinProbability {
-			suspected = append(suspected, suspectedEval{evalID, regressionProbability, delta.Delta})
+		if regressionProbability < suspectedRegressionMinProbability {
+			continue
+		}
+		headUpperError := headEstimate.CI.Upper - headEstimate.Point
+		priorLowerError := priorEstimate.Point - priorEstimate.CI.Lower
+		if needsPrior := canSamplePrior && (!needsHead || priorLowerError > headUpperError); needsHead || needsPrior {
+			suspected = append(suspected, suspectedEval{evalID, regressionProbability, delta.Delta, needsHead, needsPrior})
 		}
 	}
 	if len(suspected) == 0 {
-		return nil, 0
+		return regressionConfirmPlan{}
 	}
 
 	slices.SortFunc(suspected, func(a, b suspectedEval) int {
 		return cmp.Or(cmp.Compare(b.regressionProbability, a.regressionProbability), cmp.Compare(a.delta, b.delta), strings.Compare(a.id, b.id))
 	})
-	if maxEvals := configuredTopUpMaxEvals(input); maxEvals > 0 && len(suspected) > maxEvals {
-		suspected = suspected[:maxEvals]
-	}
-
-	selected := make([]string, 0, len(suspected))
-	clampedBatchSize := max(input.batchSize, 1)
-	for _, candidate := range suspected {
-		selected = append(selected, candidate.id)
-		if remaining := confirmationCap - input.pool.SamplesPerEval[candidate.id]; remaining > 0 && remaining < clampedBatchSize {
-			clampedBatchSize = remaining
+	maxEvals := configuredTopUpMaxEvals(input)
+	collectSide := func(want func(suspectedEval) bool, samples map[string]int) ([]string, int) {
+		var ids []string
+		clampedBatch := max(input.batchSize, 1)
+		for _, candidate := range suspected {
+			if !want(candidate) || (maxEvals > 0 && len(ids) >= maxEvals) {
+				continue
+			}
+			ids = append(ids, candidate.id)
+			if remaining := confirmationCap - samples[candidate.id]; remaining > 0 && remaining < clampedBatch {
+				clampedBatch = remaining
+			}
 		}
+		return ids, clampedBatch
 	}
-	return selected, clampedBatchSize
+	headEvals, headBatchSize := collectSide(func(s suspectedEval) bool { return s.needsHead }, input.pool.SamplesPerEval)
+	priorEvals, priorBatchSize := collectSide(func(s suspectedEval) bool { return s.needsPrior }, priorCommit.pool.SamplesPerEval)
+	return regressionConfirmPlan{
+		headEvals: headEvals, headBatchSize: headBatchSize,
+		priorCommit: priorCommit.sha, priorPool: priorCommit.pool, priorRuns: priorRuns,
+		priorEvals: priorEvals, priorBatchSize: priorBatchSize,
+	}
 }
 
-func (r *HeadTopUpRunner) resolveTopUpSelection(ctx context.Context, input topUpSelectionInput) ([]string, *v1alpha1.EvalSubsetSpec, int, string) {
-	manifest := r.loadManifestForRuns(ctx, input.commitRuns)
-	if confirmationEvals, confirmationBatchSize := selectRegressionConfirmationEvals(input, manifest); len(confirmationEvals) > 0 {
-		return confirmationEvals, nil, confirmationBatchSize, ""
-	}
+func (r *HeadTopUpRunner) resolveTopUpSelection(ctx context.Context, input topUpSelectionInput, manifest *v1alpha1.Manifest) ([]string, *v1alpha1.EvalSubsetSpec, string) {
 	if manifest != nil {
 		if len(input.seedRun.Spec.Evals) > 0 {
 			filterManifestEvals(manifest, input.seedRun.Spec.Evals, nil)
 		}
 		selected, skipReason := r.selectEvalsByVOI(ctx, input, manifest, configuredTopUpMaxEvals(input))
-		return selected, nil, input.batchSize, skipReason
+		return selected, nil, skipReason
 	}
 
 	// Fallback Stop Condition A when no manifest is available: overall pooled CI half-width reached.
 	if input.pool != nil && input.pool.OverallCIHalfWidth() <= input.targetCIHalfWidth {
-		return nil, nil, input.batchSize, "target CI half-width reached"
+		return nil, nil, "target CI half-width reached"
 	}
 
 	if len(input.seedRun.Spec.Evals) > 0 {
 		eligible := slices.DeleteFunc(slices.Clone(input.seedRun.Spec.Evals), func(id string) bool { return input.cappedEvals[id] })
 		if len(eligible) == 0 {
-			return nil, nil, input.batchSize, "all eligible evals reached sample cap"
+			return nil, nil, "all eligible evals reached sample cap"
 		}
-		return eligible, nil, input.batchSize, ""
+		return eligible, nil, ""
 	}
 
 	var evalSubset *v1alpha1.EvalSubsetSpec
@@ -719,10 +777,9 @@ func (r *HeadTopUpRunner) resolveTopUpSelection(ctx context.Context, input topUp
 	}
 
 	if len(input.cappedEvals) > 0 {
-		selected, subset, skipReason := r.selectUncappedEvals(input, evalSubset, loadHistory)
-		return selected, subset, input.batchSize, skipReason
+		return r.selectUncappedEvals(input, evalSubset, loadHistory)
 	}
-	return nil, evalSubset, input.batchSize, ""
+	return nil, evalSubset, ""
 }
 
 func (r *HeadTopUpRunner) selectUncappedEvals(
@@ -1014,7 +1071,7 @@ func recentPriorCommits(matchedRuns []*v1alpha1.Run, headCommit string) []priorC
 	commits := make([]priorCommitPool, 0, len(runsBySHA))
 	for sha, runs := range runsBySHA {
 		var latest time.Time
-		for _, run := range runs {
+		for _, run := range commitRecencyRuns(runs) {
 			if commitTime, _ := pooling.RunCommitTime(run); commitTime.After(latest) {
 				latest = commitTime
 			}
@@ -1294,6 +1351,13 @@ func runCommitTime(run *v1alpha1.Run, logger logr.Logger) time.Time {
 	return run.CreationTimestamp.Time
 }
 
+func commitRecencyRuns(runs []*v1alpha1.Run) []*v1alpha1.Run {
+	if nonConfirm := slices.DeleteFunc(slices.Clone(runs), isPriorRegressionConfirmRun); len(nonConfirm) > 0 {
+		return nonConfirm
+	}
+	return runs
+}
+
 func (r *HeadTopUpRunner) findNewestHeadCommit(runsBySHA map[string][]*v1alpha1.Run) string {
 	type commitInfo struct {
 		sha        string
@@ -1305,7 +1369,7 @@ func (r *HeadTopUpRunner) findNewestHeadCommit(runsBySHA map[string][]*v1alpha1.
 	for sha, runs := range runsBySHA {
 		var latestCTime time.Time
 		var latestCreated time.Time
-		for _, run := range runs {
+		for _, run := range commitRecencyRuns(runs) {
 			ct := runCommitTime(run, r.logger)
 			if ct.After(latestCTime) {
 				latestCTime = ct

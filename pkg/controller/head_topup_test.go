@@ -1502,7 +1502,7 @@ func TestHeadTopUp_RegressionConfirmation(t *testing.T) {
 		return created
 	}
 
-	t.Run("prioritizes suspected head regression while skipping decided and expectedFail", func(t *testing.T) {
+	t.Run("prioritizes suspected head and prior regression while skipping decided and expectedFail", func(t *testing.T) {
 		runOld := makeRun("base-aaaaaaa", "aaaaaaa", tOld, 8,
 			evalStatus("suspected", 8, 8, false), evalStatus("decided", 8, 8, false),
 			evalStatus("exp-fail", 8, 8, false), evalStatus("noisy", 8, 4, false))
@@ -1511,8 +1511,20 @@ func TestHeadTopUp_RegressionConfirmation(t *testing.T) {
 			evalStatus("exp-fail", 8, 5, true), evalStatus("noisy", 8, 4, false))
 
 		created := runPass(t, nil, runOld, runNew)
-		if len(created) != 1 || created[0].Spec.Repo.Commit != "bbbbbbb" || !slices.Equal(created[0].Spec.Evals, []string{"suspected"}) {
-			t.Fatalf("expected single head confirmation run for suspected eval, got %+v", created)
+		if len(created) != 2 || created[0].Spec.Repo.Commit != "bbbbbbb" || !slices.Equal(created[0].Spec.Evals, []string{"suspected"}) ||
+			created[0].Annotations[AnnotationRegressionConfirmHead] != "" ||
+			created[1].Spec.Repo.Commit != "aaaaaaa" || !slices.Equal(created[1].Spec.Evals, []string{"suspected"}) ||
+			created[1].Annotations[AnnotationRegressionConfirmHead] != "bbbbbbb" {
+			t.Fatalf("expected head and prior confirmation runs for suspected eval, got %+v", created)
+		}
+
+		// When C_old already has tighter lower error than C_new's upper error, schedule C_new only.
+		created = runPass(t, nil,
+			makeRun("base-aaaaaaa", "aaaaaaa", tOld, 16, evalStatus("suspected", 16, 15, false)),
+			makeRun("base-bbbbbbb", "bbbbbbb", tNew, 8, evalStatus("suspected", 8, 5, false)),
+		)
+		if len(created) != 1 || created[0].Spec.Repo.Commit != "bbbbbbb" {
+			t.Fatalf("expected single head confirmation run when prior error is tighter, got %+v", created)
 		}
 	})
 
@@ -1522,9 +1534,22 @@ func TestHeadTopUp_RegressionConfirmation(t *testing.T) {
 			makeRun("base-aaaaaaa", "aaaaaaa", tOld, 8, evalStatus("suspected", 8, 8, false)),
 			makeRun("base-bbbbbbb", "bbbbbbb", tNew, 8, evalStatus("suspected", 8, 5, false)),
 		)
-		if len(created) != 1 || created[0].Spec.SampleRange.Start != 9 || created[0].Spec.SampleRange.End != 12 {
-			t.Fatalf("expected clamped 9..12 confirmation batch, got %+v", created)
+		if len(created) != 2 || created[0].Spec.SampleRange.Start != 9 || created[0].Spec.SampleRange.End != 12 ||
+			created[1].Spec.Repo.Commit != "aaaaaaa" || created[1].Spec.SampleRange.Start != 9 || created[1].Spec.SampleRange.End != 12 {
+			t.Fatalf("expected clamped 9..12 head and prior confirmation batches, got %+v", created)
 		}
+
+		// When C_new hits confirmation cap, schedule bounded confirmation on C_old alone.
+		created = runPass(t, cap12,
+			makeRun("base-aaaaaaa", "aaaaaaa", tOld, 8, evalStatus("suspected", 8, 8, false)),
+			makeRun("base-bbbbbbb", "bbbbbbb", tNew, 12, evalStatus("suspected", 12, 8, false)),
+		)
+		if len(created) != 1 || created[0].Spec.Repo.Commit != "aaaaaaa" ||
+			created[0].Spec.SampleRange.Start != 9 || created[0].Spec.SampleRange.End != 12 ||
+			created[0].Annotations[AnnotationRegressionConfirmHead] != "bbbbbbb" {
+			t.Fatalf("expected single clamped 9..12 prior confirmation run, got %+v", created)
+		}
+
 		if created := runPass(t, cap12,
 			makeRun("base-aaaaaaa", "aaaaaaa", tOld, 12, evalStatus("suspected", 12, 12, false)),
 			makeRun("base-bbbbbbb", "bbbbbbb", tNew, 12, evalStatus("suspected", 12, 9, false)),
@@ -1533,15 +1558,75 @@ func TestHeadTopUp_RegressionConfirmation(t *testing.T) {
 		}
 	})
 
-	t.Run("stops at branch USD budget", func(t *testing.T) {
-		budget, cost := 6.0, 4.0
-		withBudget := func(cfg *ClusterConfig) { cfg.DefaultBudgetUSD = &budget }
+	t.Run("stops at branch USD budget including prior confirmation spend", func(t *testing.T) {
+		headCost, priorConfirmCost := 4.0, 5.0
+		withBudget := func(limit float64) func(*ClusterConfig) {
+			return func(cfg *ClusterConfig) { cfg.DefaultBudgetUSD = &limit }
+		}
 		runOld := makeRun("base-aaaaaaa", "aaaaaaa", tOld, 8, evalStatus("suspected", 8, 8, false))
 		runNew := makeRun("base-bbbbbbb", "bbbbbbb", tNew, 8, evalStatus("suspected", 8, 5, false))
-		runNew.Status.CostUSD = &cost
+		runNew.Status.CostUSD = &headCost
 
-		if created := runPass(t, withBudget, runOld, runNew); len(created) != 0 {
+		if created := runPass(t, withBudget(6.0), runOld, runNew); len(created) != 0 {
 			t.Fatalf("expected 0 runs when projected confirmation exceeds $6 budget, got %+v", created)
+		}
+		// $9 budget fits head confirmation ($4+$4=$8) but blocks a second prior confirmation ($8+$4=$12).
+		if created := runPass(t, withBudget(9.0), runOld, runNew); len(created) != 1 || created[0].Spec.Repo.Commit != "bbbbbbb" {
+			t.Fatalf("expected single head confirmation run under $9 budget, got %+v", created)
+		}
+
+		// Completed prior-commit confirmation spend for C_new counts toward C_new's $9 budget.
+		runNewStillSuspected := makeRun("base-bbbbbbb", "bbbbbbb", tNew, 8, evalStatus("suspected", 8, 6, false))
+		runNewStillSuspected.Status.CostUSD = &headCost
+		confirmOld := makeBaseRun("base-aaaaaaa-2", repo, "main", "aaaaaaa", tOld, "2", v1alpha1.RunPhaseCompleted,
+			[]v1alpha1.EvalStatus{evalStatus("suspected", 4, 4, false)}, &v1alpha1.SampleRange{Start: 9, End: 12})
+		confirmOld.Annotations[AnnotationRegressionConfirmHead] = "bbbbbbb"
+		confirmOld.Status.CostUSD = &priorConfirmCost
+		if created := runPass(t, withBudget(9.0), runOld, confirmOld, runNewStillSuspected); len(created) != 0 {
+			t.Fatalf("expected 0 runs once combined head + prior confirmation cost reaches $9 budget, got %+v", created)
+		}
+	})
+
+	t.Run("falls back to normal head top-up when prior commit is unschedulable", func(t *testing.T) {
+		cap12 := func(cfg *ClusterConfig) { cfg.HeadMaxSamplesPerEval, cfg.DefaultBatchSize = 12, 8 }
+		baseRuns := func() (*v1alpha1.Run, *v1alpha1.Run) {
+			return makeRun("base-aaaaaaa", "aaaaaaa", tOld, 8, evalStatus("suspected", 8, 8, false), evalStatus("other", 8, 4, false)),
+				makeRun("base-bbbbbbb", "bbbbbbb", tNew, 12, evalStatus("suspected", 12, 8, false), evalStatus("other", 8, 4, false))
+		}
+		assertNormalFallback := func(t *testing.T, runs ...client.Object) {
+			t.Helper()
+			created := runPass(t, cap12, runs...)
+			if len(created) != 1 || created[0].Spec.Repo.Commit != "bbbbbbb" || !slices.Equal(created[0].Spec.Evals, []string{"other"}) {
+				t.Fatalf("expected normal head top-up fallback for uncapped eval, got %+v", created)
+			}
+		}
+
+		runOld, runNew := baseRuns()
+		inFlightOld := makeBaseRun("base-aaaaaaa-2", repo, "main", "aaaaaaa", tOld, "2", v1alpha1.RunPhaseRunning, nil, nil)
+		assertNormalFallback(t, runOld, inFlightOld, runNew)
+
+		runOld, runNew = baseRuns()
+		fail1 := makeBaseRun("base-aaaaaaa-2", repo, "main", "aaaaaaa", tOld, "2", v1alpha1.RunPhaseFailed, nil, nil)
+		fail2 := makeBaseRun("base-aaaaaaa-3", repo, "main", "aaaaaaa", tOld, "3", v1alpha1.RunPhaseFailed, nil, nil)
+		assertNormalFallback(t, runOld, fail1, fail2, runNew)
+
+		runOld, runNew = baseRuns()
+		runOld.Spec.Repo.URL = ""
+		assertNormalFallback(t, runOld, runNew)
+	})
+
+	t.Run("newer prior confirmation run does not overtake head on equal commit timestamp", func(t *testing.T) {
+		runOld := makeRun("base-aaaaaaa", "aaaaaaa", tOld, 8, evalStatus("suspected", 8, 8, false))
+		runNew := makeRun("base-bbbbbbb", "bbbbbbb", tOld, 8, evalStatus("suspected", 8, 5, false))
+		runNew.CreationTimestamp = metav1.NewTime(tOld.Add(time.Second))
+		confirmOld := makeBaseRun("base-aaaaaaa-2", repo, "main", "aaaaaaa", tOld, "2", v1alpha1.RunPhaseCompleted,
+			[]v1alpha1.EvalStatus{evalStatus("suspected", 8, 7, false)}, &v1alpha1.SampleRange{Start: 9, End: 16})
+		confirmOld.CreationTimestamp = metav1.NewTime(tOld.Add(5 * time.Minute))
+		confirmOld.Annotations[AnnotationRegressionConfirmHead] = "bbbbbbb"
+
+		created := runPass(t, nil, runOld, confirmOld, runNew)
+		if len(created) != 1 || created[0].Spec.Repo.Commit != "bbbbbbb" {
+			t.Fatalf("expected head commit bbbbbbb to remain newest despite newer C_old confirmation run, got %+v", created)
 		}
 	})
 }
